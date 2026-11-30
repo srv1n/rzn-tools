@@ -65,16 +65,42 @@ pub enum At {
     Order(u64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+/// Something a block carries: an image, a video, a link. An image may carry the text read from
+/// it: `ocr_text` from an OCR engine (the desktop's macOS Vision at capture), named by
+/// `ocr_profile`, and `described_text` from a vision model for an image OCR could not read,
+/// named by `described_profile`. The index takes the text only under its own media profile.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Attachment {
     /// image, video, audio, document, link.
     pub kind: String,
+    /// Names the attachment inside its item, for text answered later; without one the index
+    /// names it `<block id>#<position>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The text OCR read from the image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+    /// The OCR engine and mode that read it, e.g. `apple-vision/accurate+language-correction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_profile: Option<String>,
+    /// Characters in `ocr_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
+    /// The OCR engine's mean confidence, 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    /// A vision model's description of an image OCR could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub described_text: Option<String>,
+    /// The vision model profile that described it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub described_profile: Option<String>,
 }
 
 /// One unit of an item's text. Items hold a flat, ordered list; a reply names what it answers in
@@ -853,6 +879,18 @@ mod tests {
         });
         item.blocks.push(block);
         item
+    }
+
+    #[test]
+    fn an_image_carries_the_text_read_from_it() {
+        let value = json!({"kind": "image", "id": "m1", "url": "https://pbs.example/a.jpg",
+            "ocr_text": "Q3 revenue 41", "ocr_profile": "apple-vision/accurate+language-correction",
+            "characters": 13, "confidence": 0.93});
+        let attachment: Attachment = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(attachment.ocr_text.as_deref(), Some("Q3 revenue 41"));
+        assert_eq!(serde_json::to_value(&attachment).unwrap(), value);
+        let bare = serde_json::to_value(Attachment { kind: "image".into(), ..Default::default() });
+        assert_eq!(bare.unwrap(), json!({"kind": "image"}));
     }
 
     #[test]
