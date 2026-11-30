@@ -101,6 +101,37 @@ pub struct Attachment {
     /// The vision model profile that described it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described_profile: Option<String>,
+    /// Pixel size of the image (or of the video's frame) as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// A video's poster image URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+    /// A video's or audio's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// A video's caption tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<Caption>,
+    /// Set by the index when it keeps the attachment's bytes: their SHA-256, hex, which names
+    /// the row of the source's media table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// Set by the index when it did not keep a video's bytes, e.g. `over_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_omitted: Option<String>,
+}
+
+/// One caption track of a video.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Caption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub url: String,
 }
 
 /// One unit of an item's text. Items hold a flat, ordered list; a reply names what it answers in
@@ -891,6 +922,18 @@ mod tests {
         assert_eq!(serde_json::to_value(&attachment).unwrap(), value);
         let bare = serde_json::to_value(Attachment { kind: "image".into(), ..Default::default() });
         assert_eq!(bare.unwrap(), json!({"kind": "image"}));
+    }
+
+    #[test]
+    fn a_video_keeps_its_poster_length_captions_and_what_the_index_kept() {
+        let value = json!({"kind": "video", "url": "https://video.example/v.mp4",
+            "width": 1280, "height": 720, "poster": "https://pbs.example/p.jpg",
+            "duration_ms": 31000, "captions": [{"lang": "en", "url": "https://c.example/en.vtt"}],
+            "video_omitted": "over_cap"});
+        let attachment: Attachment = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(attachment.duration_ms, Some(31_000));
+        assert_eq!(attachment.captions[0].lang.as_deref(), Some("en"));
+        assert_eq!(serde_json::to_value(&attachment).unwrap(), value);
     }
 
     #[test]
