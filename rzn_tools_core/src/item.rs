@@ -767,11 +767,19 @@ pub struct ItemsBatch {
 /// Read a get's `structuredContent`: a full `rzn.item/v2`, or a batch answer whose items are
 /// each checked. An item that fails its check fails only its own key (`permanent`).
 pub fn get_answer_from_value(value: JsonValue) -> Result<ItemsBatch, String> {
-    if value.get("type").and_then(JsonValue::as_str) == Some(ITEM_V2_TYPE) {
+    // An item names its key (its `type` may be left out); a batch answer names at least one of
+    // its four lists. Anything else is no answer.
+    if value.get("key").is_some() || value.get("type").is_some() {
         return item_from_value(value).map(|item| ItemsBatch {
             items: vec![item],
             ..ItemsBatch::default()
         });
+    }
+    if !["items", "not_modified", "gone", "failed"]
+        .iter()
+        .any(|field| value.get(*field).is_some())
+    {
+        return Err("a get answered neither an item nor a result per key".into());
     }
     let raw: ItemsBatch = serde_json::from_value(value).map_err(|e| e.to_string())?;
     let mut batch = ItemsBatch {
@@ -978,6 +986,13 @@ mod tests {
         let single = get_answer_from_value(serde_json::to_value(video()).unwrap()).unwrap();
         assert_eq!(single.items.len(), 1);
         assert!(single.gone.is_empty() && single.failed.is_empty());
+        let mut untyped = serde_json::to_value(video()).unwrap();
+        untyped.as_object_mut().unwrap().remove("type");
+        assert_eq!(get_answer_from_value(untyped).unwrap().items.len(), 1);
+        assert!(get_answer_from_value(json!({"error": "boom"})).is_err());
+        let mut wrong = serde_json::to_value(video()).unwrap();
+        wrong["type"] = json!("rzn.items/v2");
+        assert!(get_answer_from_value(wrong).is_err(), "a wrong type is refused");
 
         let mut broken = video();
         broken.key = "youtube:video:bad".into();
