@@ -7,8 +7,8 @@ use super::{
 };
 use crate::error::ConnectorError;
 use crate::item::{
-    shared_item_fields, At, Block, Description, FieldDescription, FieldType, Item, ItemsPage,
-    KindDescription, Listing, Party, Truncated,
+    shared_item_fields, At, Block, ChangeType, Description, FieldDescription, FieldType, Item,
+    ItemsPage, KindDescription, Listing, Party, Truncated,
 };
 use serde_json::json;
 
@@ -196,6 +196,8 @@ pub(super) fn description() -> Description {
             kind: "video".to_string(),
             identity: "youtube:video:<video id>".to_string(),
             listing: Listing::Full,
+            // A video is never edited: a regenerated caption track is not a new version.
+            change_types: vec![ChangeType::Created, ChangeType::Deleted],
             scopes: vec!["playlist".to_string(), "channel".to_string()],
             list_tool: "list".to_string(),
             get_tool: "get".to_string(),
@@ -306,6 +308,7 @@ mod tests {
         let kind = &value["kinds"][0];
         assert_eq!(kind["identity"], "youtube:video:<video id>");
         assert_eq!(kind["scopes"], json!(["playlist", "channel"]));
+        assert_eq!(kind["change_types"], json!(["created", "deleted"]));
         let fields = kind["fields"].as_array().unwrap();
         assert!(fields
             .iter()

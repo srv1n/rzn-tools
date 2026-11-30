@@ -492,12 +492,33 @@ impl FieldDescription {
     }
 }
 
+/// A change a listing of a kind can show. A kind that cannot be edited (a YouTube video,
+/// whose captions may be regenerated but never mean a new video) declares no `edited`, so a
+/// key with a stored version is never fetched again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeType {
+    Created,
+    Edited,
+    Deleted,
+}
+
+impl ChangeType {
+    /// Every change: what a kind that declares nothing can produce.
+    pub fn all() -> Vec<ChangeType> {
+        vec![ChangeType::Created, ChangeType::Edited, ChangeType::Deleted]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KindDescription {
     pub kind: String,
     /// The identity rule, for example `youtube:video:<video id>`.
     pub identity: String,
     pub listing: Listing,
+    /// The changes a listing of this kind can show; all three when not declared.
+    #[serde(default = "ChangeType::all")]
+    pub change_types: Vec<ChangeType>,
     /// Scope arguments the list tool accepts (channel, playlist, subreddit, ...).
     pub scopes: Vec<String>,
     /// The tool that lists items and the tool that fetches one.
@@ -727,7 +748,10 @@ mod tests {
     fn an_item_that_names_no_audience_is_restricted() {
         let item = video();
         assert_eq!(item.audience(), Audience::Restricted);
-        assert!(serde_json::to_value(&item).unwrap().get("audience").is_none());
+        assert!(serde_json::to_value(&item)
+            .unwrap()
+            .get("audience")
+            .is_none());
         let public = video().public();
         assert_eq!(serde_json::to_value(&public).unwrap()["audience"], "public");
         let pushed: Item = serde_json::from_value(json!({
@@ -814,6 +838,7 @@ mod tests {
                 kind: "video".into(),
                 identity: "youtube:video:<video id>".into(),
                 listing: Listing::Full,
+                change_types: vec![ChangeType::Created, ChangeType::Deleted],
                 scopes: vec!["playlist".into()],
                 list_tool: "list".into(),
                 get_tool: "get".into(),
@@ -825,6 +850,22 @@ mod tests {
             value["kinds"][0]["fields"][0],
             json!({"name": "views", "of": "item", "type": "number", "list": false, "changes": true})
         );
+        assert_eq!(
+            value["kinds"][0]["change_types"],
+            json!(["created", "deleted"])
+        );
+        assert_eq!(
+            serde_json::from_value::<Description>(value).unwrap(),
+            description
+        );
+        // A describe written before change types were declared reads as all three.
+        let mut older = serde_json::to_value(&description).unwrap();
+        older["kinds"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("change_types");
+        let older: Description = serde_json::from_value(older).unwrap();
+        assert_eq!(older.kinds[0].change_types, ChangeType::all());
     }
 
     #[test]

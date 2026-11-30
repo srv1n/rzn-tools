@@ -7,8 +7,8 @@ use super::fetch::Validators;
 use super::page::PageFields;
 use crate::error::ConnectorError;
 use crate::item::{
-    rfc3339, shared_item_fields, Description, DocumentRef, FieldDescription, FieldType, Item,
-    ItemsPage, KindDescription, Listing, Party,
+    rfc3339, shared_item_fields, ChangeType, Description, DocumentRef, FieldDescription, FieldType,
+    Item, ItemsPage, KindDescription, Listing, Party,
 };
 use serde_json::json;
 
@@ -269,6 +269,7 @@ pub(super) fn description() -> Description {
             kind: "page".to_string(),
             identity: "<normalized URL>".to_string(),
             listing: Listing::Full,
+            change_types: ChangeType::all(),
             scopes: vec![
                 "urls".to_string(),
                 "sitemap".to_string(),
