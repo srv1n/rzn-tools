@@ -162,6 +162,10 @@ fn items_type() -> String {
     ITEMS_V2_TYPE.to_string()
 }
 
+fn one_key() -> u32 {
+    1
+}
+
 fn describe_type() -> String {
     DESCRIBE_V2_TYPE.to_string()
 }
@@ -519,6 +523,10 @@ pub struct KindDescription {
     /// The changes a listing of this kind can show; all three when not declared.
     #[serde(default = "ChangeType::all")]
     pub change_types: Vec<ChangeType>,
+    /// The most keys one get call takes (`{"item_refs": [...]}`); 1, the default, means one
+    /// key per call (`{"item_ref": ...}`).
+    #[serde(default = "one_key")]
+    pub get_batch_max: u32,
     /// Scope arguments the list tool accepts (channel, playlist, subreddit, ...).
     pub scopes: Vec<String>,
     /// The tool that lists items and the tool that fetches one.
@@ -694,6 +702,101 @@ fn check_fields(fields: &Fields) -> Result<(), String> {
     Ok(())
 }
 
+/// Why a get gave no item for a key (connector contract 3.2). `transient`: a timeout, a 5xx or
+/// a transport error, retried with backoff. `rate_limited`: a 429 or quota signal; the caller
+/// waits `retry_after_s` and the item's attempts are not used up. `permanent`: a retry at the
+/// same version cannot help (a contract violation, an unsupported format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GetErrorClass {
+    Transient,
+    RateLimited,
+    Permanent,
+}
+
+/// A failed get of one key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GetError {
+    pub class: GetErrorClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl std::fmt::Display for GetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let class = match self.class {
+            GetErrorClass::Transient => "transient",
+            GetErrorClass::RateLimited => "rate_limited",
+            GetErrorClass::Permanent => "permanent",
+        };
+        write!(f, "get {class}")?;
+        if let Some(code) = &self.code {
+            write!(f, " ({code})")?;
+        }
+        if let Some(after) = self.retry_after_s {
+            write!(f, ", retry after {after} s")?;
+        }
+        if let Some(message) = &self.message {
+            write!(f, ": {message}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for GetError {}
+
+/// A get's answer, per key (connector contract 2.3): the full items, the keys whose
+/// conditional get matched, the keys gone at the source and the keys that failed. One bad key
+/// never fails the others. A single-key get may answer a bare `rzn.item/v2` instead.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ItemsBatch {
+    #[serde(default)]
+    pub items: Vec<Item>,
+    #[serde(default)]
+    pub not_modified: Vec<String>,
+    #[serde(default)]
+    pub gone: Vec<String>,
+    #[serde(default)]
+    pub failed: BTreeMap<String, GetError>,
+}
+
+/// Read a get's `structuredContent`: a full `rzn.item/v2`, or a batch answer whose items are
+/// each checked. An item that fails its check fails only its own key (`permanent`).
+pub fn get_answer_from_value(value: JsonValue) -> Result<ItemsBatch, String> {
+    if value.get("type").and_then(JsonValue::as_str) == Some(ITEM_V2_TYPE) {
+        return item_from_value(value).map(|item| ItemsBatch {
+            items: vec![item],
+            ..ItemsBatch::default()
+        });
+    }
+    let raw: ItemsBatch = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let mut batch = ItemsBatch {
+        items: Vec::with_capacity(raw.items.len()),
+        ..raw
+    };
+    for item in raw.items {
+        match item.check() {
+            Ok(()) => batch.items.push(item),
+            Err(problem) => {
+                batch.failed.insert(
+                    item.key.clone(),
+                    GetError {
+                        class: GetErrorClass::Permanent,
+                        retry_after_s: None,
+                        code: Some("contract_violation".into()),
+                        message: Some(problem),
+                    },
+                );
+            }
+        }
+    }
+    Ok(batch)
+}
+
 /// Read `structuredContent` as an item, refusing anything that is not a full `rzn.item/v2`.
 pub fn item_from_value(value: JsonValue) -> Result<Item, String> {
     let item: Item = serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -839,6 +942,7 @@ mod tests {
                 identity: "youtube:video:<video id>".into(),
                 listing: Listing::Full,
                 change_types: vec![ChangeType::Created, ChangeType::Deleted],
+                get_batch_max: 1,
                 scopes: vec!["playlist".into()],
                 list_tool: "list".into(),
                 get_tool: "get".into(),
@@ -866,6 +970,35 @@ mod tests {
             .remove("change_types");
         let older: Description = serde_json::from_value(older).unwrap();
         assert_eq!(older.kinds[0].change_types, ChangeType::all());
+        assert_eq!(older.kinds[0].get_batch_max, 1);
+    }
+
+    #[test]
+    fn a_get_answers_an_item_or_per_key_results() {
+        let single = get_answer_from_value(serde_json::to_value(video()).unwrap()).unwrap();
+        assert_eq!(single.items.len(), 1);
+        assert!(single.gone.is_empty() && single.failed.is_empty());
+
+        let mut broken = video();
+        broken.key = "youtube:video:bad".into();
+        broken.blocks.clear();
+        let batch = get_answer_from_value(json!({
+            "items": [serde_json::to_value(video()).unwrap(), serde_json::to_value(broken).unwrap()],
+            "gone": ["youtube:video:gone"],
+            "failed": {"youtube:video:slow": {"class": "rate_limited", "retry_after_s": 30}},
+        }))
+        .unwrap();
+        assert_eq!(batch.items.len(), 1, "a broken item fails only its own key");
+        assert_eq!(batch.gone, vec!["youtube:video:gone".to_string()]);
+        assert_eq!(
+            batch.failed["youtube:video:slow"].class,
+            GetErrorClass::RateLimited
+        );
+        assert_eq!(batch.failed["youtube:video:slow"].retry_after_s, Some(30));
+        assert_eq!(
+            batch.failed["youtube:video:bad"].class,
+            GetErrorClass::Permanent
+        );
     }
 
     #[test]

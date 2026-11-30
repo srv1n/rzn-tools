@@ -198,6 +198,7 @@ pub(super) fn description() -> Description {
             listing: Listing::Full,
             // A video is never edited: a regenerated caption track is not a new version.
             change_types: vec![ChangeType::Created, ChangeType::Deleted],
+            get_batch_max: 1,
             scopes: vec!["playlist".to_string(), "channel".to_string()],
             list_tool: "list".to_string(),
             get_tool: "get".to_string(),

@@ -270,6 +270,7 @@ pub(super) fn description() -> Description {
             identity: "<normalized URL>".to_string(),
             listing: Listing::Full,
             change_types: ChangeType::all(),
+            get_batch_max: 1,
             scopes: vec![
                 "urls".to_string(),
                 "sitemap".to_string(),
