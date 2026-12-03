@@ -16,6 +16,7 @@ pub mod oauth;
 pub mod oauth_client;
 pub mod paths;
 pub mod resolver;
+pub mod source_http;
 pub mod system_metadata;
 pub mod transport;
 pub mod usage;

@@ -103,7 +103,7 @@ impl From<&page::PageFields> for WebMetadata {
 }
 
 mod discover;
-mod fetch;
+use crate::source_http::pace as fetch;
 mod item_v2;
 #[cfg(test)]
 mod live_checks;
@@ -210,7 +210,15 @@ impl WebConnector {
         validators: &fetch::Validators,
     ) -> Result<PageFetch, ConnectorError> {
         let headers = self.request_headers(browser, cookies)?;
-        let fetched = fetch::get(&self.client, url, &headers, validators, self.gap).await?;
+        let fetched = fetch::get(
+            &self.client,
+            url,
+            &headers,
+            validators,
+            self.gap,
+            fetch::WEB_RETRIES,
+        )
+        .await?;
         if fetched.status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(PageFetch::NotModified(fetch::Validators {
                 etag: fetched.validators.etag.or_else(|| validators.etag.clone()),
@@ -321,6 +329,7 @@ impl WebConnector {
             &headers,
             &fetch::Validators::default(),
             self.gap,
+            fetch::WEB_RETRIES,
         )
         .await?;
         let status = fetched.status;

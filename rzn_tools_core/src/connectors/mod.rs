@@ -134,3 +134,20 @@ pub mod apple_messages;
 pub mod apple_notes;
 #[cfg(all(target_os = "macos", feature = "apple-reminders"))]
 pub mod apple_reminders;
+
+/// A kit connector answering only from recorded exchanges: the conformance kit's entry
+/// (`tests/connector_conformance.rs`). `make new-connector` adds a connector's line here.
+pub fn replay_connector(
+    name: &str,
+    http: crate::source_http::SourceHttp,
+) -> Option<Result<Box<dyn crate::Connector>, crate::error::ConnectorError>> {
+    let _ = &http;
+    match name {
+        #[cfg(feature = "slack")]
+        "slack" => Some(
+            slack::SlackConnector::replay(http).map(|c| Box::new(c) as Box<dyn crate::Connector>),
+        ),
+        // new-connector: replay
+        _ => None,
+    }
+}

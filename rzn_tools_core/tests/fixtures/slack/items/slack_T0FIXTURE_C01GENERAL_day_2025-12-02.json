@@ -1,0 +1,51 @@
+{
+  "acl": {
+    "inherited_from": "C01GENERAL",
+    "principals": [
+      {
+        "directory": "T0FIXTURE",
+        "display": "workspace members",
+        "id": "T0FIXTURE",
+        "kind": "everyone_internal"
+      }
+    ]
+  },
+  "author": {
+    "id": "U02BOB",
+    "name": "U02BOB"
+  },
+  "blocks": [
+    {
+      "id": "1764640000.000100",
+      "kind": "message",
+      "text": "morning"
+    },
+    {
+      "author": {
+        "id": "U01ALICE",
+        "name": "U01ALICE"
+      },
+      "fields": {
+        "mentions": [
+          "U02BOB"
+        ]
+      },
+      "id": "1764680000.000100",
+      "kind": "message",
+      "published_at": "2025-12-02T12:53:20.000100Z",
+      "text": "standup notes for @U02BOB"
+    }
+  ],
+  "key": "slack:T0FIXTURE:C01GENERAL:day:2025-12-02",
+  "kind": "channel_day",
+  "marker": "n=2;e=1764680000.000100",
+  "published_at": "2025-12-02T01:46:40.000100Z",
+  "published_in": {
+    "id": "C01GENERAL",
+    "name": "#general",
+    "url": "https://app.slack.com/client/T0FIXTURE/C01GENERAL"
+  },
+  "title": "#general 2025-12-02",
+  "type": "rzn.item/v2",
+  "url": "https://app.slack.com/client/T0FIXTURE/C01GENERAL"
+}

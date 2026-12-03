@@ -1,0 +1,62 @@
+{
+  "acl": {
+    "inherited_from": "C01GENERAL",
+    "principals": [
+      {
+        "directory": "T0FIXTURE",
+        "display": "workspace members",
+        "id": "T0FIXTURE",
+        "kind": "everyone_internal"
+      }
+    ]
+  },
+  "author": {
+    "id": "U02BOB",
+    "name": "U02BOB"
+  },
+  "blocks": [
+    {
+      "id": "1764650000.000100",
+      "kind": "post",
+      "text": "Who owns the deploy on Friday?"
+    },
+    {
+      "author": {
+        "id": "U01ALICE",
+        "name": "U01ALICE"
+      },
+      "id": "1764650500.000100",
+      "kind": "comment",
+      "parent": "1764650000.000100",
+      "published_at": "2025-12-02T04:41:40.000100Z",
+      "text": "I do. Runbook is here (https://wiki.example.com/deploy)."
+    },
+    {
+      "counts": {
+        "reactions": 1
+      },
+      "fields": {
+        "mentions": [
+          "U01ALICE"
+        ]
+      },
+      "id": "1764651000.000100",
+      "kind": "comment",
+      "parent": "1764650000.000100",
+      "published_at": "2025-12-02T04:50:00.000100Z",
+      "text": "thanks @U01ALICE"
+    }
+  ],
+  "key": "slack:T0FIXTURE:C01GENERAL:thread:1764650000.000100",
+  "kind": "thread",
+  "marker": "r=2;l=1764651000.000100;e=;t=0",
+  "published_at": "2025-12-02T04:33:20.000100Z",
+  "published_in": {
+    "id": "C01GENERAL",
+    "name": "#general",
+    "url": "https://app.slack.com/client/T0FIXTURE/C01GENERAL"
+  },
+  "title": "Who owns the deploy on Friday?",
+  "type": "rzn.item/v2",
+  "url": "https://app.slack.com/client/T0FIXTURE/C01GENERAL/thread/C01GENERAL-1764650000.000100"
+}

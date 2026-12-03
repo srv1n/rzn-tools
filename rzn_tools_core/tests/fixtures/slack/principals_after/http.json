@@ -1,0 +1,160 @@
+{
+  "recorded_at": 1764806400.0,
+  "hand_built": true,
+  "note": "hand-built from Slack's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test workspace",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/auth.test",
+      "query": {},
+      "status": 200,
+      "body": {
+        "ok": true,
+        "url": "https://fixture.slack.com/",
+        "team": "Fixture",
+        "user": "rzn",
+        "team_id": "T0FIXTURE",
+        "user_id": "U00RZNBOT",
+        "bot_id": "B00RZN"
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.list",
+      "query": {
+        "types": "private_channel",
+        "exclude_archived": "true",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channels": [
+          {
+            "id": "C02PRIVATE",
+            "name": "secret-proj",
+            "is_channel": true,
+            "is_private": true,
+            "is_member": true,
+            "is_archived": false
+          }
+        ],
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.members",
+      "query": {
+        "channel": "C02PRIVATE",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "members": [
+          "U01ALICE",
+          "U04DAN",
+          "U05EVE",
+          "U09BOT"
+        ],
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/users.info",
+      "query": {
+        "user": "U01ALICE"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "user": {
+          "id": "U01ALICE",
+          "team_id": "T0FIXTURE",
+          "name": "alice",
+          "deleted": false,
+          "is_bot": false,
+          "profile": {
+            "real_name": "Alice",
+            "display_name": "Alice",
+            "email": "alice@example.com"
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/users.info",
+      "query": {
+        "user": "U04DAN"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "user": {
+          "id": "U04DAN",
+          "team_id": "T0FIXTURE",
+          "name": "dan",
+          "deleted": false,
+          "is_bot": false,
+          "profile": {
+            "real_name": "Dan",
+            "display_name": "Dan",
+            "email": "shared@example.com"
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/users.info",
+      "query": {
+        "user": "U05EVE"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "user": {
+          "id": "U05EVE",
+          "team_id": "T0FIXTURE",
+          "name": "eve",
+          "deleted": false,
+          "is_bot": false,
+          "profile": {
+            "real_name": "Eve",
+            "display_name": "Eve",
+            "email": "shared@example.com"
+          }
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/users.info",
+      "query": {
+        "user": "U09BOT"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "user": {
+          "id": "U09BOT",
+          "team_id": "T0FIXTURE",
+          "name": "bot",
+          "deleted": false,
+          "is_bot": true,
+          "profile": {
+            "real_name": "Bot",
+            "display_name": "Bot"
+          }
+        }
+      }
+    }
+  ]
+}

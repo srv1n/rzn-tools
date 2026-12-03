@@ -1,6 +1,8 @@
-//! One HTTP request at a time per host, paced (source-network design 3.4 and 3.9): 1 s apart with
-//! jitter, longer when the host answers slowly, with back-off on 429 and 5xx. A get carries the
-//! last fetch's validators, so an unchanged page answers 304 and costs nothing further.
+//! One HTTP request at a time per host (or per host and credential), paced (source-network
+//! design 3.4 and 3.9): a gap apart with jitter, longer when the host answers slowly, with
+//! back-off on 429 and 5xx up to a caller's retry count. A get carries the last fetch's
+//! validators, so an unchanged page answers 304 and costs nothing further. Promoted from the web
+//! connector's own `fetch.rs` (connector-kit spec 3.1).
 
 use crate::error::ConnectorError;
 use crate::http::HttpClient;
@@ -13,11 +15,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The gap between two requests to one host.
-pub(super) const HOST_GAP: Duration = Duration::from_secs(1);
-/// Retries of a 429 or 5xx answer before it is returned as it is.
-const RETRIES: u32 = 3;
+pub(crate) const HOST_GAP: Duration = Duration::from_secs(1);
+#[cfg(feature = "web")]
+/// The web connector's retries of a 429 or 5xx answer before it is returned as it is.
+pub(crate) const WEB_RETRIES: u32 = 3;
 /// The longest wait a `Retry-After` header may ask for.
-const MAX_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
 /// A slow answer stretches the gap by its own duration, up to this.
 const MAX_SLOW: Duration = Duration::from_secs(10);
 
@@ -43,7 +46,7 @@ fn jitter(base: Duration) -> Duration {
 }
 
 /// The wait before the next request, given how long the last one took.
-pub(super) fn next_gap(base: Duration, took: Duration) -> Duration {
+pub(crate) fn next_gap(base: Duration, took: Duration) -> Duration {
     base + took.min(MAX_SLOW) / 2 + jitter(base)
 }
 
@@ -59,12 +62,13 @@ fn backoff(base: Duration, attempt: u32, retry_after: Option<&HeaderValue>) -> D
 
 /// The last fetch's validators, sent as `If-None-Match` and `If-Modified-Since`.
 #[derive(Debug, Default, Clone)]
-pub(super) struct Validators {
+pub(crate) struct Validators {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
 }
 
 impl Validators {
+    #[cfg(feature = "web")]
     pub fn from_args(args: &serde_json::Map<String, serde_json::Value>) -> Self {
         let text = |name: &str| {
             args.get(name)
@@ -86,13 +90,22 @@ impl Validators {
 
 /// One answered request.
 #[derive(Debug)]
-pub(super) struct Fetched {
+#[cfg_attr(
+    not(feature = "web"),
+    expect(
+        dead_code,
+        reason = "the URL, type and validators are the web connector's"
+    )
+)]
+pub(crate) struct Fetched {
     pub status: StatusCode,
     /// The URL after redirects.
     pub final_url: String,
     pub body: Vec<u8>,
     pub content_type: Option<String>,
     pub validators: Validators,
+    /// A `Retry-After` in seconds, when the answer carried one.
+    pub retry_after: Option<u64>,
 }
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -103,13 +116,29 @@ fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option
 }
 
 /// GET `url` through `client` (so through its proxy, when it has one), paced per host. A 429 or
-/// 5xx is retried with back-off; the last answer is returned whatever its status.
-pub(super) async fn get(
+/// 5xx is retried with back-off `retries` times; the last answer is returned whatever its status.
+#[cfg(feature = "web")]
+pub(crate) async fn get(
     client: &HttpClient,
     url: &str,
     headers: &HeaderMap,
     validators: &Validators,
     base: Duration,
+    retries: u32,
+) -> Result<Fetched, ConnectorError> {
+    get_in_slot(client, url, headers, validators, base, retries, None).await
+}
+
+/// [`get`], paced in the slot of the host plus `lane` when given (one slot per credential, so
+/// two workspaces of one API never wait for each other).
+pub(crate) async fn get_in_slot(
+    client: &HttpClient,
+    url: &str,
+    headers: &HeaderMap,
+    validators: &Validators,
+    base: Duration,
+    retries: u32,
+    lane: Option<&str>,
 ) -> Result<Fetched, ConnectorError> {
     let parsed = url::Url::parse(url)
         .map_err(|e| ConnectorError::InvalidParams(format!("invalid URL {url}: {e}")))?;
@@ -117,7 +146,10 @@ pub(super) async fn get(
         .host_str()
         .ok_or_else(|| ConnectorError::InvalidParams(format!("URL {url} has no host")))?
         .to_ascii_lowercase();
-    let slot = host_slot(&host);
+    let slot = host_slot(&match lane {
+        Some(lane) => format!("{host}#{lane}"),
+        None => host,
+    });
     let mut next = slot.lock().await;
     let mut attempt = 0;
     loop {
@@ -143,7 +175,7 @@ pub(super) async fn get(
         };
         let status = response.status();
         if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && attempt < RETRIES
+            && attempt < retries
         {
             attempt += 1;
             let wait = backoff(base, attempt, response.headers().get("retry-after"));
@@ -158,7 +190,12 @@ pub(super) async fn get(
             .map_err(|e| ConnectorError::Other(format!("read {url}: {e}")))?
             .to_vec();
         *next = Some(Instant::now() + next_gap(base, started.elapsed()));
+        let retry_after = response_headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
         return Ok(Fetched {
+            retry_after,
             status,
             final_url,
             body,

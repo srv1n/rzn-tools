@@ -3,13 +3,13 @@
 //! survive. Listings come from a URL list, a sitemap, an RSS/Atom feed, a site (its robots.txt
 //! sitemaps and llms.txt) or an llms.txt; there is no link-following crawler.
 
-use super::fetch::Validators;
 use super::page::PageFields;
 use crate::error::ConnectorError;
 use crate::item::{
     rfc3339, shared_item_fields, ChangeType, Description, DocumentRef, FieldDescription, FieldType,
     Item, ItemsPage, KindDescription, Listing, Party,
 };
+use crate::source_http::pace::Validators;
 use serde_json::json;
 
 /// Query parameters that only track a click and never change the page (design 3.3).
@@ -281,6 +281,15 @@ pub(super) fn description() -> Description {
             list_tool: "list_pages".to_string(),
             get_tool: "scrape_url".to_string(),
             fields,
+            shape: Some(crate::item::Shape::Document),
+            auth: Some(crate::item::AuthHint {
+                kind: crate::item::AuthKind::Public,
+                provider: None,
+                scopes: Vec::new(),
+            }),
+            delta: None,
+            rate: None,
+            acl: Some(crate::item::AclScope::None),
         }],
     )
 }

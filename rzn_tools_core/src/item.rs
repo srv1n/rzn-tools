@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value as JsonValue};
 use std::collections::{BTreeMap, HashSet};
 
+mod kit;
+pub use kit::{
+    Acl, AclScope, AuthHint, AuthKind, DeltaHint, PageMode, Principal, PrincipalKind, RateHint,
+    Shape, LIST_RESET,
+};
+
 pub const ITEM_V2_TYPE: &str = "rzn.item/v2";
 pub const ITEMS_V2_TYPE: &str = "rzn.items/v2";
 pub const DESCRIBE_V2_TYPE: &str = "rzn.describe/v2";
@@ -294,6 +300,10 @@ pub struct Item {
     /// The shared item this item is about, for an item pushed to a private index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_item: Option<SharedItem>,
+    /// Who may read it at the source, for a kind that declares `acl`. Outside the content
+    /// hash: the platform maps it to readers, so a permissions change re-parses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Acl>,
 }
 
 impl Item {
@@ -317,6 +327,7 @@ impl Item {
             truncated: None,
             audience: None,
             shared_item: None,
+            acl: None,
         }
     }
 
@@ -329,6 +340,12 @@ impl Item {
     /// Everyone sees it: shorthand for [`Audience::Public`].
     pub fn public(self) -> Self {
         self.with_audience(Audience::Public)
+    }
+
+    /// Who may read it at the source.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = Some(acl);
+        self
     }
 
     /// The item's audience: absent is restricted.
@@ -459,6 +476,12 @@ impl Item {
         if let Some(date) = &self.published_at {
             check_date(date)?;
         }
+        if let Some(acl) = &self.acl {
+            acl.check()?;
+            if self.audience() == Audience::Public {
+                return Err("an item with an acl is not public".into());
+            }
+        }
         check_fields(&self.fields)
     }
 }
@@ -473,6 +496,15 @@ pub struct ItemsPage {
     #[serde(default)]
     pub next_cursor: Option<String>,
     pub listing: Listing,
+    /// `delta` when the call took `since`: the items changed since then, nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PageMode>,
+    /// Keys the source reports deleted since `since` (delta pages only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    /// On the last page: the `since` of the next delta call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 impl ItemsPage {
@@ -482,6 +514,9 @@ impl ItemsPage {
             items,
             next_cursor,
             listing,
+            mode: None,
+            removed: Vec::new(),
+            state: None,
         }
     }
 }
@@ -590,6 +625,18 @@ pub struct KindDescription {
     pub list_tool: String,
     pub get_tool: String,
     pub fields: Vec<FieldDescription>,
+    /// The item's structure, which picks the parse step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthHint>,
+    /// Set when the list tool takes `since` and answers delta pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<RateHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<AclScope>,
 }
 
 /// What a connector exposes, returned once by its `describe` tool.
@@ -920,7 +967,10 @@ mod tests {
         let attachment: Attachment = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(attachment.ocr_text.as_deref(), Some("Q3 revenue 41"));
         assert_eq!(serde_json::to_value(&attachment).unwrap(), value);
-        let bare = serde_json::to_value(Attachment { kind: "image".into(), ..Default::default() });
+        let bare = serde_json::to_value(Attachment {
+            kind: "image".into(),
+            ..Default::default()
+        });
         assert_eq!(bare.unwrap(), json!({"kind": "image"}));
     }
 
@@ -1036,6 +1086,11 @@ mod tests {
                 list_tool: "list".into(),
                 get_tool: "get".into(),
                 fields: vec![FieldDescription::item("views", FieldType::Number).count()],
+                shape: None,
+                auth: None,
+                delta: None,
+                rate: None,
+                acl: None,
             }],
         );
         let value = serde_json::to_value(&description).unwrap();
@@ -1073,7 +1128,10 @@ mod tests {
         assert!(get_answer_from_value(json!({"error": "boom"})).is_err());
         let mut wrong = serde_json::to_value(video()).unwrap();
         wrong["type"] = json!("rzn.items/v2");
-        assert!(get_answer_from_value(wrong).is_err(), "a wrong type is refused");
+        assert!(
+            get_answer_from_value(wrong).is_err(),
+            "a wrong type is refused"
+        );
 
         let mut broken = video();
         broken.key = "youtube:video:bad".into();
@@ -1095,6 +1153,35 @@ mod tests {
             batch.failed["youtube:video:bad"].class,
             GetErrorClass::Permanent
         );
+    }
+
+    #[test]
+    fn kit_fields_are_optional_and_an_acl_never_rides_a_public_item() {
+        let page: ItemsPage = serde_json::from_value(json!({
+            "items": [], "next_cursor": null, "listing": "feed",
+            "mode": "delta", "removed": ["k:1"], "state": "1700000000.000000"
+        }))
+        .unwrap();
+        assert_eq!((page.mode, page.removed.len()), (Some(PageMode::Delta), 1));
+        let plain = serde_json::to_value(ItemsPage::new(vec![], None, Listing::Full)).unwrap();
+        assert!(plain.get("mode").is_none() && plain.get("removed").is_none());
+
+        let group = Principal {
+            kind: PrincipalKind::Group,
+            id: "C1".into(),
+            directory: "T1".into(),
+            email: None,
+            display: None,
+        };
+        let mut item = video().with_acl(Acl::of(vec![group]));
+        item.check().unwrap();
+        let value = serde_json::to_value(&item).unwrap();
+        assert_eq!(value["acl"]["principals"][0]["kind"], "group");
+        assert!(item.clone().public().check().unwrap_err().contains("not public"));
+        item.acl = Some(Acl::default());
+        assert!(item.check().is_err(), "an acl must name principals or why it is unreadable");
+        item.acl = Some(Acl::unreadable("refused"));
+        item.check().unwrap();
     }
 
     #[test]

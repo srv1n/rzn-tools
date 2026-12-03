@@ -1,0 +1,431 @@
+{
+  "recorded_at": 1764720000.0,
+  "hand_built": true,
+  "note": "hand-built from Slack's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test workspace",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/auth.test",
+      "query": {},
+      "status": 200,
+      "body": {
+        "ok": true,
+        "url": "https://fixture.slack.com/",
+        "team": "Fixture",
+        "user": "rzn",
+        "team_id": "T0FIXTURE",
+        "user_id": "U00RZNBOT",
+        "bot_id": "B00RZN"
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.list",
+      "query": {
+        "types": "public_channel,private_channel",
+        "exclude_archived": "true",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channels": [
+          {
+            "id": "C01GENERAL",
+            "name": "general",
+            "is_channel": true,
+            "is_private": false,
+            "is_member": true,
+            "is_archived": false
+          },
+          {
+            "id": "C02PRIVATE",
+            "name": "secret-proj",
+            "is_channel": true,
+            "is_private": true,
+            "is_member": true,
+            "is_archived": false
+          },
+          {
+            "id": "C03RANDOM",
+            "name": "random",
+            "is_channel": true,
+            "is_private": false,
+            "is_member": false,
+            "is_archived": false
+          }
+        ],
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C01GENERAL",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764680000.000100",
+            "user": "U01ALICE",
+            "text": "standup notes for <@U02BOB>"
+          },
+          {
+            "type": "message",
+            "ts": "1764650000.000100",
+            "user": "U02BOB",
+            "text": "Who owns the deploy on Friday?",
+            "thread_ts": "1764650000.000100",
+            "reply_count": 2,
+            "latest_reply": "1764651000.000100",
+            "reply_users": [
+              "U01ALICE",
+              "U02BOB"
+            ]
+          }
+        ],
+        "has_more": true,
+        "response_metadata": {
+          "next_cursor": "bmV4dF90czoxNzY0NjQwMDAw"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C01GENERAL",
+        "limit": "200",
+        "cursor": "bmV4dF90czoxNzY0NjQwMDAw"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764640000.000100",
+            "user": "U02BOB",
+            "text": "morning"
+          },
+          {
+            "type": "message",
+            "ts": "1764600000.000100",
+            "user": "U01ALICE",
+            "text": "lunch at noon?",
+            "edited": {
+              "user": "U01ALICE",
+              "ts": "1764600100.000000"
+            }
+          },
+          {
+            "type": "message",
+            "subtype": "channel_join",
+            "ts": "1764560000.000100",
+            "user": "U02BOB",
+            "text": "<@U02BOB> has joined the channel"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C02PRIVATE",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764690000.000100",
+            "user": "U01ALICE",
+            "text": "Budget draft attached",
+            "thread_ts": "1764690000.000100",
+            "reply_count": 1,
+            "latest_reply": "1764690500.000100",
+            "files": [
+              {
+                "id": "F01BUDGET",
+                "name": "budget.xlsx",
+                "title": "budget.xlsx"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "ts": "1764610000.000100",
+            "user": "U03CAROL",
+            "text": "kickoff tomorrow"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.info",
+      "query": {
+        "channel": "C01GENERAL"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": {
+          "id": "C01GENERAL",
+          "name": "general",
+          "is_channel": true,
+          "is_private": false,
+          "is_member": true,
+          "is_archived": false
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.info",
+      "query": {
+        "channel": "C02PRIVATE"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": {
+          "id": "C02PRIVATE",
+          "name": "secret-proj",
+          "is_channel": true,
+          "is_private": true,
+          "is_member": true,
+          "is_archived": false
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.replies",
+      "query": {
+        "channel": "C01GENERAL",
+        "ts": "1764650000.000100",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764650000.000100",
+            "user": "U02BOB",
+            "text": "Who owns the deploy on Friday?",
+            "thread_ts": "1764650000.000100",
+            "reply_count": 2,
+            "latest_reply": "1764651000.000100",
+            "reply_users": [
+              "U01ALICE",
+              "U02BOB"
+            ]
+          },
+          {
+            "type": "message",
+            "ts": "1764650500.000100",
+            "user": "U01ALICE",
+            "text": "I do. Runbook is <https://wiki.example.com/deploy|here>.",
+            "thread_ts": "1764650000.000100",
+            "parent_user_id": "U02BOB"
+          },
+          {
+            "type": "message",
+            "ts": "1764651000.000100",
+            "user": "U02BOB",
+            "text": "thanks <@U01ALICE>",
+            "thread_ts": "1764650000.000100",
+            "parent_user_id": "U02BOB",
+            "reactions": [
+              {
+                "name": "+1",
+                "users": [
+                  "U01ALICE"
+                ],
+                "count": 1
+              }
+            ]
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C01GENERAL",
+        "oldest": "1764633600.000000",
+        "latest": "1764719999.999999",
+        "inclusive": "true",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764680000.000100",
+            "user": "U01ALICE",
+            "text": "standup notes for <@U02BOB>"
+          },
+          {
+            "type": "message",
+            "ts": "1764650000.000100",
+            "user": "U02BOB",
+            "text": "Who owns the deploy on Friday?",
+            "thread_ts": "1764650000.000100",
+            "reply_count": 2,
+            "latest_reply": "1764651000.000100",
+            "reply_users": [
+              "U01ALICE",
+              "U02BOB"
+            ]
+          },
+          {
+            "type": "message",
+            "ts": "1764640000.000100",
+            "user": "U02BOB",
+            "text": "morning"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C01GENERAL",
+        "oldest": "1764547200.000000",
+        "latest": "1764633599.999999",
+        "inclusive": "true",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764600000.000100",
+            "user": "U01ALICE",
+            "text": "lunch at noon?",
+            "edited": {
+              "user": "U01ALICE",
+              "ts": "1764600100.000000"
+            }
+          },
+          {
+            "type": "message",
+            "subtype": "channel_join",
+            "ts": "1764560000.000100",
+            "user": "U02BOB",
+            "text": "<@U02BOB> has joined the channel"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.replies",
+      "query": {
+        "channel": "C02PRIVATE",
+        "ts": "1764690000.000100",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764690000.000100",
+            "user": "U01ALICE",
+            "text": "Budget draft attached",
+            "thread_ts": "1764690000.000100",
+            "reply_count": 1,
+            "latest_reply": "1764690500.000100",
+            "files": [
+              {
+                "id": "F01BUDGET",
+                "name": "budget.xlsx",
+                "title": "budget.xlsx"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "ts": "1764690500.000100",
+            "user": "U03CAROL",
+            "text": "looks good",
+            "thread_ts": "1764690000.000100"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C02PRIVATE",
+        "oldest": "1764547200.000000",
+        "latest": "1764633599.999999",
+        "inclusive": "true",
+        "limit": "200"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764610000.000100",
+            "user": "U03CAROL",
+            "text": "kickoff tomorrow"
+          }
+        ],
+        "has_more": false,
+        "response_metadata": {
+          "next_cursor": ""
+        }
+      }
+    }
+  ]
+}

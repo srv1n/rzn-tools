@@ -1,0 +1,20 @@
+{
+  "recorded_at": 1764720000.0,
+  "hand_built": true,
+  "note": "hand-built from Slack's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test workspace",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.info",
+      "query": {
+        "channel": "C01GENERAL"
+      },
+      "status": 429,
+      "body": {
+        "ok": false,
+        "error": "ratelimited"
+      },
+      "retry_after": 45
+    }
+  ]
+}

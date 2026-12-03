@@ -3,10 +3,10 @@ title: "Connectors"
 subject: connectors
 keywords: [providers, adapters, sources, features, tools]
 part_of: overview
-describes: [rzn_tools_core/src/connectors, rzn_tools_core/Cargo.toml, rzn_tools_core/src/lib.rs, rzn_tools_core/src/http.rs]
+describes: [rzn_tools_core/src/connectors, rzn_tools_core/Cargo.toml, rzn_tools_core/src/lib.rs, rzn_tools_core/src/http.rs, rzn_tools_core/src/source_http, rzn_tools_core/src/item/kit.rs, rzn_tools_core/tests/connector_conformance.rs, scripts/new_connector.sh]
 status: canonical
 created: 2026-08-23
-last_verified: 2026-08-23 @ working-tree
+last_verified: 2026-12-03 @ working-tree
 read_when: "You need the current connector catalog."
 skip_when: "You need exact tool arguments. Use the live schema."
 ---
@@ -22,6 +22,23 @@ rzn-tools call <connector> <tool> --args '<json-object>'
 ```
 
 The registry in [`rzn_tools_core/src/lib.rs`](../../rzn_tools_core/src/lib.rs) is the name authority. The connector modules are the behavior authority.
+
+## Kit connectors
+
+A source connector is a thin mapping on the connector kit (backend
+`docs/plans/source-network/connector-kit-spec.md`):
+
+- `describe` declares per kind `shape`, `auth`, `delta`, `rate` and `acl`; a list page may carry
+  `mode: delta`, `removed` and, on its last page, `state`; an item may carry `acl` (the source's
+  own users and groups, or `unreadable`). All optional (`rzn_tools_core/src/item/kit.rs`).
+- Every request goes through `SourceHttp` (`rzn_tools_core/src/source_http/`): paced per host and
+  credential, a token per call, one honoured `Retry-After` of at most 30 s, otherwise typed
+  `rate_limited`, `auth_failed`, `gone`, `permanent` or `transient`. A connector never sleeps or
+  retries.
+- Fixtures: `tests/fixtures/<name>/<scenario>/http.json`, recorded with `RZN_RECORD=<dir>` and
+  scrubbed of tokens, emails and names; `tests/connector_conformance.rs` replays them and runs
+  checks C1 to C9. `RZN_BLESS=1` rewrites the golden items.
+- `make new-connector NAME=<name> SHAPE=<shape> PROVIDER=<provider>` writes the scaffold.
 
 ## Build sets
 
@@ -44,7 +61,7 @@ The registry in [`rzn_tools_core/src/lib.rs`](../../rzn_tools_core/src/lib.rs) i
 | `weather` | wttr.in weather reads | Forecast length is one to three days. |
 | `x` | Official X API reads and writes | Auth and provider access levels apply. |
 | `linkedin` | Identity, post, token, and raw API operations | An imported token is required. |
-| `slack` | Channel, message, file, and user reads | The connector does not send messages. |
+| `slack` | Channel, message, file, and user reads; as a source, `describe`, `list` (threads and channel days, delta with `since`), `get` and `principals` (private-channel members with their emails) | The connector does not send messages. Fixtures are hand-built until a test workspace is recorded. |
 | `discord` | Server reads, ingest windows, and message send | A bot token is required. |
 | `telegram` | Login, dialog, message, search, and send | Login state stays in the process. |
 | `whatsapp` | Local WuzAPI sidecar and message operations | The sidecar is unofficial. |

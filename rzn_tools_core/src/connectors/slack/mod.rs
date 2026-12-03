@@ -1,19 +1,30 @@
+//! Slack: the agent tools (channels, messages, threads, search, files, users) and the source
+//! tools (`describe`, `list`, `get`, `principals`; `source.rs`, `item_v2.rs`). Every request goes
+//! through the shared [`SourceHttp`] client, which paces and types failures; this connector
+//! never sleeps or retries.
+
+mod item_v2;
+mod source;
+
 use async_trait::async_trait;
 use rmcp::model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::auth::AuthDetails;
 use crate::auth_store::{AuthStore, FileAuthStore};
 use crate::capabilities::{ConnectorConfigSchema, Field, FieldType};
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
-use crate::utils::{collect_paginated_with_cursor, structured_result_with_text, Page};
+use crate::source_http::{into_connector_error, SourceHttp};
+use crate::utils::{
+    collect_paginated_with_cursor, structured_result, structured_result_with_text, Page,
+};
 use crate::Connector;
+use source::Source;
 
-const SLACK_API_BASE: &str = "https://slack.com/api";
 const SLACK_MAX_PER_REQUEST: u32 = 200;
 const SLACK_MAX_TOTAL: u32 = 5_000;
 const SLACK_MAX_REQUESTS: usize = 100;
@@ -22,6 +33,10 @@ const SLACK_MAX_REQUESTS: usize = 100;
 pub struct SlackConnector {
     client: HttpClient,
     auth: AuthDetails,
+    /// The paced client, built on first use and rebuilt when the auth (its proxy) changes; a
+    /// replay client for fixtures never is.
+    http: Arc<Mutex<Option<Arc<SourceHttp>>>>,
+    replay: bool,
 }
 
 impl SlackConnector {
@@ -29,12 +44,50 @@ impl SlackConnector {
         let client = HttpClient::new(Egress::from_auth(&auth)?, |b| {
             b.user_agent("rzn-datasourcer/0.1 slack-connector")
         })?;
-        Ok(Self { client, auth })
+        Ok(Self {
+            client,
+            auth,
+            http: Arc::default(),
+            replay: false,
+        })
     }
 
+    /// A connector that answers only from recorded exchanges (conformance fixtures).
+    pub fn replay(http: SourceHttp) -> Result<Self, ConnectorError> {
+        let client = HttpClient::new(Egress::default(), |b| b)?;
+        let mut auth = AuthDetails::new();
+        auth.insert("access_token".into(), "fixture".into());
+        Ok(Self {
+            client,
+            auth,
+            http: Arc::new(Mutex::new(Some(Arc::new(http)))),
+            replay: true,
+        })
+    }
+
+    fn http(&self) -> Arc<SourceHttp> {
+        let mut slot = self
+            .http
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.get_or_insert_with(|| {
+            Arc::new(SourceHttp::live(self.client.clone(), Some(item_v2::RATE)))
+        })
+        .clone()
+    }
+
+    /// The token the host handed for this call (`access_token`, D-115), a configured `token`,
+    /// or, on the desktop and CLI only, the file store.
     fn resolve_token(&self) -> Option<String> {
-        if let Some(t) = self.auth.get("token") {
+        if let Some(t) = self
+            .auth
+            .get("access_token")
+            .or_else(|| self.auth.get("token"))
+        {
             return Some(t.clone());
+        }
+        if self.replay {
+            return None;
         }
         let store = FileAuthStore::new_default();
         store
@@ -50,93 +103,98 @@ impl SlackConnector {
         let token = self.resolve_token().ok_or_else(|| {
             ConnectorError::Authentication("Slack token not configured".to_string())
         })?;
-        let url = format!("{}/{}", SLACK_API_BASE, method);
-        self.send_with_backoff(|client| client.get(&url).bearer_auth(&token).query(&params))
+        let http = self.http();
+        let source = Source {
+            http: &http,
+            token: Some(&token),
+        };
+        source
+            .call(method, params)
             .await
+            .map_err(into_connector_error)
     }
 
-    async fn send_with_backoff<F>(&self, build: F) -> Result<Value, ConnectorError>
-    where
-        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-    {
-        use tokio::time::{sleep, Duration};
-        const MAX_RETRIES: usize = 4; // total attempts = 1 + retries
-        let mut delay_ms = 800u64;
-        let mut last_status: Option<u16> = None;
-
-        for attempt in 0..=MAX_RETRIES {
-            let resp = build(&*self.client)
-                .try_clone()
-                .unwrap_or_else(|| build(&*self.client))
-                .send()
-                .await;
-
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    if status.as_u16() == 429 {
-                        // Rate-limited: compute wait
-                        let retry_after = r
-                            .headers()
-                            .get("Retry-After")
-                            .and_then(|h| h.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(Duration::from_secs)
-                            .unwrap_or_else(|| Duration::from_millis(delay_ms));
-                        if attempt == MAX_RETRIES {
-                            return Err(ConnectorError::Other(format!(
-                                "Slack rate limited (429) after {} attempts",
-                                attempt + 1
-                            )));
-                        }
-                        sleep(retry_after).await;
-                        delay_ms = (delay_ms as f64 * 1.8) as u64; // exponential-ish
-                        last_status = Some(429);
-                        continue;
-                    }
-                    if status.is_server_error() {
-                        if attempt == MAX_RETRIES {
-                            let body = r.text().await.unwrap_or_default();
-                            return Err(ConnectorError::Other(format!(
-                                "Slack server error {}: {}",
-                                status.as_u16(),
-                                body
-                            )));
-                        }
-                        sleep(Duration::from_millis(delay_ms)).await;
-                        delay_ms = (delay_ms as f64 * 1.6) as u64;
-                        last_status = Some(status.as_u16());
-                        continue;
-                    }
-                    // Parse JSON and check ok
-                    let v: Value = r.json().await.map_err(ConnectorError::HttpRequest)?;
-                    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                        return Ok(v);
-                    } else {
-                        let err = v
-                            .get("error")
-                            .and_then(|e| e.as_str())
-                            .unwrap_or("unknown_error");
-                        return Err(ConnectorError::Other(format!("Slack API error: {}", err)));
-                    }
+    async fn source_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<CallToolResult, ConnectorError> {
+        let token = self.resolve_token();
+        let http = self.http();
+        let source = Source {
+            http: &http,
+            token: token.as_deref(),
+        };
+        match name {
+            "list" => structured_result(&source.list(args).await.map_err(into_connector_error)?),
+            "principals" => structured_result(
+                &source
+                    .principals(args)
+                    .await
+                    .map_err(into_connector_error)?,
+            ),
+            _ => {
+                let keys = source::get_keys(args);
+                if keys.is_empty() || keys.len() > source::GET_BATCH_MAX as usize {
+                    return Err(ConnectorError::InvalidParams(format!(
+                        "get takes item_ref or 1 to {} item_refs",
+                        source::GET_BATCH_MAX
+                    )));
                 }
-                Err(e) => {
-                    if attempt == MAX_RETRIES {
-                        return Err(ConnectorError::HttpRequest(e));
-                    }
-                    // network error: backoff then retry
-                    sleep(Duration::from_millis(delay_ms)).await;
-                    delay_ms = (delay_ms as f64 * 1.6) as u64;
-                    last_status = None;
-                    continue;
-                }
+                structured_result(&source.get(&keys).await)
             }
         }
-        Err(ConnectorError::Other(format!(
-            "Slack request failed after retries (last_status={:?})",
-            last_status
-        )))
     }
+}
+
+fn source_tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+    Tool {
+        name: Cow::Borrowed(name),
+        title: None,
+        description: Some(Cow::Borrowed(description)),
+        input_schema: Arc::new(schema.as_object().expect("Schema object").clone()),
+        output_schema: None,
+        annotations: None,
+        icons: None,
+    }
+}
+
+fn source_tools() -> Vec<Tool> {
+    let meta = |category: &str| json!({"category": category, "supports_output_format": false});
+    vec![
+        source_tool(
+            "describe",
+            "What this connector gives an index: per item kind (thread, channel_day), the identity rule, shape, auth, delta, rate and permission hints. Returns rzn.describe/v2.",
+            json!({"type": "object", "properties": {}, "_meta": meta("describe")}),
+        ),
+        source_tool(
+            "list",
+            "One page of the channels the app is in, as rzn.items/v2 entries: a thread per message with replies, a channel_day per channel and UTC day of other messages. With since (Unix seconds, the last page's state) only what changed, removed keys included.",
+            json!({"type": "object", "properties": {
+                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel ids; all the app is in when absent"},
+                "types": {"type": "string", "description": "public_channel,private_channel (default)"},
+                "since": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer"}
+            }, "_meta": meta("list")}),
+        ),
+        source_tool(
+            "get",
+            "Whole items by key (item_ref, or up to 20 item_refs): a thread with its replies or a channel day. Answers items, gone keys and typed failures.",
+            json!({"type": "object", "properties": {
+                "item_ref": {"type": "string"},
+                "item_refs": {"type": "array", "items": {"type": "string"}}
+            }, "_meta": meta("get")}),
+        ),
+        source_tool(
+            "principals",
+            "One private channel per page as a principal group with its member ids, plus a principal per member with the email users.info gives.",
+            json!({"type": "object", "properties": {
+                "types": {"type": "string", "description": "private_channel (default),mpim,im"},
+                "cursor": {"type": "string"}
+            }, "_meta": meta("list")}),
+        ),
+    ]
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,7 +390,7 @@ impl Connector for SlackConnector {
         &self,
         _request: Option<PaginatedRequestParam>,
     ) -> Result<ListToolsResult, ConnectorError> {
-        let tools = vec![
+        let mut tools = vec![
             Tool {
                 name: Cow::Borrowed("test_auth"),
                 title: None,
@@ -467,6 +525,7 @@ impl Connector for SlackConnector {
                 icons: None,
             },
         ];
+        tools.extend(source_tools());
 
         Ok(ListToolsResult {
             tools,
@@ -483,6 +542,8 @@ impl Connector for SlackConnector {
         let args_map = serde_json::Map::from_iter(args);
 
         match name {
+            "describe" => structured_result(&item_v2::description()),
+            "list" | "get" | "principals" => self.source_tool(name, &args_map).await,
             "test_auth" => {
                 let v = self.api_get("auth.test", &[]).await?;
                 structured_result_with_text(&v, None)
@@ -835,6 +896,12 @@ impl Connector for SlackConnector {
     async fn set_auth_details(&mut self, details: AuthDetails) -> Result<(), ConnectorError> {
         self.client.apply_auth(&details)?;
         self.auth = details.clone();
+        if !self.replay {
+            *self
+                .http
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         // Persist for CLI convenience
         if !self.auth.is_empty() {
             let store = FileAuthStore::new_default();

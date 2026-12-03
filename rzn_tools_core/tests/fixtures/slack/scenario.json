@@ -1,0 +1,73 @@
+{
+  "hand_built": true,
+  "note": "hand-built from Slack's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test workspace",
+  "full": {
+    "dir": "full",
+    "list_args": {},
+    "keys": [
+      "slack:T0FIXTURE:C01GENERAL:thread:1764650000.000100",
+      "slack:T0FIXTURE:C01GENERAL:day:2025-12-02",
+      "slack:T0FIXTURE:C01GENERAL:day:2025-12-01",
+      "slack:T0FIXTURE:C02PRIVATE:thread:1764690000.000100",
+      "slack:T0FIXTURE:C02PRIVATE:day:2025-12-01"
+    ]
+  },
+  "delta": {
+    "dir": "delta",
+    "list_args": {},
+    "expect": {
+      "created": [
+        "slack:T0FIXTURE:C01GENERAL:day:2025-12-03"
+      ],
+      "edited": [
+        "slack:T0FIXTURE:C01GENERAL:thread:1764650000.000100"
+      ],
+      "removed": [
+        "slack:T0FIXTURE:C02PRIVATE:thread:1764690000.000100"
+      ]
+    }
+  },
+  "gone": {
+    "dir": "delta",
+    "keys": [
+      "slack:T0FIXTURE:C02PRIVATE:thread:1764690000.000100"
+    ]
+  },
+  "acl": {
+    "after": "acl_after",
+    "widened": [
+      "slack:T0FIXTURE:C02PRIVATE:thread:1764690000.000100",
+      "slack:T0FIXTURE:C02PRIVATE:day:2025-12-01"
+    ],
+    "narrowed": [
+      "slack:T0FIXTURE:C01GENERAL:thread:1764650000.000100",
+      "slack:T0FIXTURE:C01GENERAL:day:2025-12-02",
+      "slack:T0FIXTURE:C01GENERAL:day:2025-12-01"
+    ],
+    "unreadable": [
+      "slack:T0FIXTURE:C04SHARED:day:2025-12-02"
+    ]
+  },
+  "principals": {
+    "before": "principals_before",
+    "after": "principals_after",
+    "list_args": {},
+    "group": "slack:T0FIXTURE:group:C02PRIVATE",
+    "added": [
+      "U04DAN",
+      "U05EVE"
+    ],
+    "dropped": [
+      "U03CAROL"
+    ],
+    "no_email": [
+      "U04DAN",
+      "U05EVE"
+    ]
+  },
+  "rate": {
+    "dir": "rate",
+    "get": "slack:T0FIXTURE:C01GENERAL:thread:1764650000.000100",
+    "retry_after_s": 45
+  }
+}

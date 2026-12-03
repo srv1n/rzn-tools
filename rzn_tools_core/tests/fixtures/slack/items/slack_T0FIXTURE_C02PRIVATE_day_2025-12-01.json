@@ -1,0 +1,36 @@
+{
+  "acl": {
+    "inherited_from": "C02PRIVATE",
+    "principals": [
+      {
+        "directory": "T0FIXTURE",
+        "display": "#secret-proj",
+        "id": "C02PRIVATE",
+        "kind": "group"
+      }
+    ]
+  },
+  "author": {
+    "id": "U03CAROL",
+    "name": "U03CAROL"
+  },
+  "blocks": [
+    {
+      "id": "1764610000.000100",
+      "kind": "message",
+      "text": "kickoff tomorrow"
+    }
+  ],
+  "key": "slack:T0FIXTURE:C02PRIVATE:day:2025-12-01",
+  "kind": "channel_day",
+  "marker": "n=1;e=1764610000.000100",
+  "published_at": "2025-12-01T17:26:40.000100Z",
+  "published_in": {
+    "id": "C02PRIVATE",
+    "name": "#secret-proj",
+    "url": "https://app.slack.com/client/T0FIXTURE/C02PRIVATE"
+  },
+  "title": "#secret-proj 2025-12-01",
+  "type": "rzn.item/v2",
+  "url": "https://app.slack.com/client/T0FIXTURE/C02PRIVATE"
+}

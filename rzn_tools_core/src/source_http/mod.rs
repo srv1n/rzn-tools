@@ -1,0 +1,344 @@
+//! `SourceHttp`: the one HTTP client a kit connector uses (connector-kit spec 3.1). It is the web
+//! connector's pacing (`pace`) promoted, plus typed failures and a replay transport.
+//!
+//! - The host hands the token per call; the client puts it on the request and never keeps it.
+//! - Requests are paced per host and credential, at the kind's declared rate.
+//! - A 429 is honoured once when its `Retry-After` is at most 30 s; otherwise it is answered as
+//!   `rate_limited` with `retry_after_s`, and the platform waits. The connector never sleeps or
+//!   retries.
+//! - 401 is `auth_failed`, 404 and 410 are `gone`, other 4xx `permanent`, 5xx and transport
+//!   errors `transient`.
+//! - Tests replay recorded exchanges ([`Recording`]); with `RZN_RECORD=<dir>` a live client
+//!   writes scrubbed exchanges to `<dir>/http.json`.
+
+pub mod pace;
+mod replay;
+
+pub use replay::{fixture_problems, scrub, Exchange, Recording};
+
+use crate::error::ConnectorError;
+use crate::http::HttpClient;
+use crate::item::{GetError, GetErrorClass, RateHint};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// `GetError.code` of a key the source no longer has (404, 410, or the source's own "not found").
+pub const GONE: &str = "gone";
+/// `GetError.code` of a refused credential (D-115): the connection needs the user again.
+pub const AUTH_FAILED: &str = "auth_failed";
+
+enum Transport {
+    Live {
+        client: HttpClient,
+        record: Option<Arc<Mutex<Recording>>>,
+        record_dir: Option<PathBuf>,
+    },
+    Replay(Arc<Mutex<Recording>>),
+}
+
+pub struct SourceHttp {
+    transport: Transport,
+    gap: Duration,
+}
+
+/// One answered request.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub retry_after: Option<u64>,
+}
+
+impl SourceHttp {
+    /// A live client paced at `rate` (one request per `60 / requests_per_minute` s per
+    /// credential; the web gap when no rate is declared).
+    pub fn live(client: HttpClient, rate: Option<RateHint>) -> Self {
+        let record_dir = std::env::var_os("RZN_RECORD").map(PathBuf::from);
+        let record = record_dir
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(Recording::new(now_unix(), Vec::new()))));
+        Self {
+            transport: Transport::Live {
+                client,
+                record,
+                record_dir,
+            },
+            gap: gap_for(rate),
+        }
+    }
+
+    /// Answers from `recording` only; no network, no credentials.
+    pub fn replay(recording: Recording) -> Self {
+        Self {
+            transport: Transport::Replay(Arc::new(Mutex::new(recording))),
+            gap: Duration::ZERO,
+        }
+    }
+
+    /// Unix seconds now: the recording's time under replay, so fixtures are deterministic.
+    pub fn now_unix(&self) -> f64 {
+        match &self.transport {
+            Transport::Live { .. } => now_unix(),
+            Transport::Replay(recording) => lock(recording).recorded_at,
+        }
+    }
+
+    /// GET `url?query` with `token` as a bearer, typed per the module rules. A 2xx answer's body
+    /// is returned as JSON.
+    pub async fn get_json(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Value, GetError> {
+        let mut honoured = false;
+        loop {
+            let answer = self.send(url, query, token).await?;
+            match answer.status {
+                200..=299 => {
+                    return serde_json::from_slice(&answer.body).map_err(|e| {
+                        failure(
+                            GetErrorClass::Transient,
+                            None,
+                            format!("{url}: not JSON: {e}"),
+                        )
+                    })
+                }
+                429 => match answer.retry_after {
+                    Some(after) if !honoured && Duration::from_secs(after) <= pace::MAX_WAIT => {
+                        honoured = true;
+                        if matches!(self.transport, Transport::Live { .. }) {
+                            tokio::time::sleep(Duration::from_secs(after)).await;
+                        }
+                    }
+                    after => {
+                        return Err(GetError {
+                            class: GetErrorClass::RateLimited,
+                            retry_after_s: Some(after.unwrap_or(60)),
+                            code: Some("rate_limited".into()),
+                            message: Some(format!("{url} answered 429")),
+                        })
+                    }
+                },
+                status => return Err(status_error(url, status)),
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Answer, GetError> {
+        match &self.transport {
+            Transport::Replay(recording) => {
+                lock(recording).answer("GET", url, query).ok_or_else(|| {
+                    failure(
+                        GetErrorClass::Permanent,
+                        Some("not_recorded"),
+                        format!("no recorded answer for GET {url} {query:?}"),
+                    )
+                })
+            }
+            Transport::Live {
+                client,
+                record,
+                record_dir,
+            } => {
+                let full = url::Url::parse_with_params(url, query)
+                    .map_err(|e| failure(GetErrorClass::Permanent, None, format!("{url}: {e}")))?;
+                let mut headers = HeaderMap::new();
+                if let Some(token) = token {
+                    let value =
+                        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                            failure(
+                                GetErrorClass::Permanent,
+                                Some(AUTH_FAILED),
+                                "token is not a header value".into(),
+                            )
+                        })?;
+                    headers.insert(AUTHORIZATION, value);
+                }
+                let lane = token.map(lane_of);
+                let fetched = pace::get_in_slot(
+                    client,
+                    full.as_str(),
+                    &headers,
+                    &pace::Validators::default(),
+                    self.gap,
+                    0,
+                    lane.as_deref(),
+                )
+                .await
+                .map_err(|e: ConnectorError| {
+                    failure(GetErrorClass::Transient, None, e.to_string())
+                })?;
+                let answer = Answer {
+                    status: fetched.status.as_u16(),
+                    body: fetched.body,
+                    retry_after: fetched.retry_after,
+                };
+                if let (Some(record), Some(dir)) = (record, record_dir) {
+                    let mut recording = lock(record);
+                    recording.push("GET", url, query, &answer);
+                    if let Err(error) = recording.write(dir) {
+                        tracing::warn!(%error, "RZN_RECORD: could not write the recording");
+                    }
+                }
+                Ok(answer)
+            }
+        }
+    }
+}
+
+fn lock(recording: &Mutex<Recording>) -> std::sync::MutexGuard<'_, Recording> {
+    recording
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn now_unix() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn gap_for(rate: Option<RateHint>) -> Duration {
+    match rate {
+        Some(rate) if rate.requests_per_minute > 0 => {
+            Duration::from_millis(60_000 / u64::from(rate.requests_per_minute))
+        }
+        _ => pace::HOST_GAP,
+    }
+}
+
+/// A short, stable name for a credential's pacing slot; never the token itself.
+fn lane_of(token: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+pub fn failure(class: GetErrorClass, code: Option<&str>, message: String) -> GetError {
+    GetError {
+        class,
+        retry_after_s: None,
+        code: code.map(str::to_string),
+        message: Some(message),
+    }
+}
+
+fn status_error(url: &str, status: u16) -> GetError {
+    let message = format!("{url} answered {status}");
+    match status {
+        401 => failure(GetErrorClass::Permanent, Some(AUTH_FAILED), message),
+        404 | 410 => failure(GetErrorClass::Permanent, Some(GONE), message),
+        400..=499 => failure(GetErrorClass::Permanent, None, message),
+        _ => failure(GetErrorClass::Transient, None, message),
+    }
+}
+
+/// Whether a failure says the key is gone at the source.
+pub fn is_gone(error: &GetError) -> bool {
+    error.code.as_deref() == Some(GONE)
+}
+
+/// A typed failure as a tool error, for a list call (whose page fails whole).
+pub fn into_connector_error(error: GetError) -> ConnectorError {
+    match error.code.as_deref() {
+        Some(AUTH_FAILED) => ConnectorError::Authentication(error.to_string()),
+        _ => ConnectorError::Other(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn recording(exchanges: Vec<Exchange>) -> Recording {
+        Recording::new(1_700_000_000.0, exchanges)
+    }
+
+    fn exchange(status: u16, retry_after: Option<u64>, body: Value) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: "https://api.example.com/x".into(),
+            query: Default::default(),
+            status,
+            retry_after,
+            body,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_retry_after_is_honoured_once_and_a_long_one_is_returned() {
+        let http = SourceHttp::replay(recording(vec![
+            exchange(429, Some(2), json!({})),
+            exchange(200, None, json!({"ok": true})),
+        ]));
+        let value = http.get_json("https://api.example.com/x", &[], None).await;
+        assert_eq!(value.unwrap(), json!({"ok": true}));
+
+        let http = SourceHttp::replay(recording(vec![exchange(429, Some(45), json!({}))]));
+        let error = http
+            .get_json("https://api.example.com/x", &[], None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, GetErrorClass::RateLimited);
+        assert_eq!(error.retry_after_s, Some(45));
+
+        let http = SourceHttp::replay(recording(vec![
+            exchange(429, Some(1), json!({})),
+            exchange(429, Some(1), json!({})),
+        ]));
+        let error = http
+            .get_json("https://api.example.com/x", &[], None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.class,
+            GetErrorClass::RateLimited,
+            "honoured once only"
+        );
+    }
+
+    #[tokio::test]
+    async fn statuses_map_to_typed_failures() {
+        for (status, class, code) in [
+            (401, GetErrorClass::Permanent, Some(AUTH_FAILED)),
+            (404, GetErrorClass::Permanent, Some(GONE)),
+            (410, GetErrorClass::Permanent, Some(GONE)),
+            (403, GetErrorClass::Permanent, None),
+            (503, GetErrorClass::Transient, None),
+        ] {
+            let http = SourceHttp::replay(recording(vec![exchange(status, None, json!({}))]));
+            let error = http
+                .get_json("https://api.example.com/x", &[], None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.class, error.code.as_deref()),
+                (class, code),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gap_follows_the_declared_rate() {
+        let rate = RateHint {
+            requests_per_minute: 50,
+            concurrency: 1,
+        };
+        assert_eq!(gap_for(Some(rate)), Duration::from_millis(1200));
+        assert_eq!(gap_for(None), pace::HOST_GAP);
+        assert_ne!(lane_of("a"), lane_of("b"));
+    }
+}

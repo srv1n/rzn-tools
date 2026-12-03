@@ -203,6 +203,15 @@ pub(super) fn description() -> Description {
             list_tool: "list".to_string(),
             get_tool: "get".to_string(),
             fields,
+            shape: Some(crate::item::Shape::Transcript),
+            auth: Some(crate::item::AuthHint {
+                kind: crate::item::AuthKind::Public,
+                provider: None,
+                scopes: Vec::new(),
+            }),
+            delta: None,
+            rate: None,
+            acl: Some(crate::item::AclScope::None),
         }],
     )
 }

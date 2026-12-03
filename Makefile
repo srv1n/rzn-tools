@@ -1,4 +1,4 @@
-.PHONY: help ensure-sccache build build-release test check clippy fmt fmt-check doc run install release release-dry-run release-prepare plugins-keygen plugins-build-rzn-tools-macos-arm64 plugins-verify plugins-validate-system-metadata sidecar-package sidecar-verify
+.PHONY: help new-connector ensure-sccache build build-release test check clippy fmt fmt-check doc run install release release-dry-run release-prepare plugins-keygen plugins-build-rzn-tools-macos-arm64 plugins-verify plugins-validate-system-metadata sidecar-package sidecar-verify
 
 # Rust entrypoint policy
 #
@@ -16,7 +16,13 @@ help:
 		'  make test CARGO_ARGS="-p rzn_tools_core"' \
 		'  make check | make clippy | make fmt | make fmt-check | make doc' \
 		'  make run CARGO_ARGS="-p rzn_tools_cli -- list"' \
-		'  make sidecar-package'
+		'  make sidecar-package' \
+		'  make new-connector NAME=<name> SHAPE=<shape> PROVIDER=<provider>'
+
+# A kit connector scaffold (backend connector-kit spec 7):
+#   make new-connector NAME=teams SHAPE=conversation PROVIDER=microsoft
+new-connector:
+	@NAME="$(NAME)" SHAPE="$(SHAPE)" PROVIDER="$(PROVIDER)" scripts/new_connector.sh
 
 ensure-sccache:
 	@command -v "$(SCCACHE)" >/dev/null 2>&1 || { \

@@ -1,0 +1,54 @@
+{
+  "acl": {
+    "inherited_from": "C02PRIVATE",
+    "principals": [
+      {
+        "directory": "T0FIXTURE",
+        "display": "#secret-proj",
+        "id": "C02PRIVATE",
+        "kind": "group"
+      }
+    ]
+  },
+  "author": {
+    "id": "U01ALICE",
+    "name": "U01ALICE"
+  },
+  "blocks": [
+    {
+      "attachments": [
+        {
+          "id": "F01BUDGET",
+          "kind": "document",
+          "title": "budget.xlsx"
+        }
+      ],
+      "id": "1764690000.000100",
+      "kind": "post",
+      "text": "Budget draft attached"
+    },
+    {
+      "author": {
+        "id": "U03CAROL",
+        "name": "U03CAROL"
+      },
+      "id": "1764690500.000100",
+      "kind": "comment",
+      "parent": "1764690000.000100",
+      "published_at": "2025-12-02T15:48:20.000100Z",
+      "text": "looks good"
+    }
+  ],
+  "key": "slack:T0FIXTURE:C02PRIVATE:thread:1764690000.000100",
+  "kind": "thread",
+  "marker": "r=1;l=1764690500.000100;e=;t=0",
+  "published_at": "2025-12-02T15:40:00.000100Z",
+  "published_in": {
+    "id": "C02PRIVATE",
+    "name": "#secret-proj",
+    "url": "https://app.slack.com/client/T0FIXTURE/C02PRIVATE"
+  },
+  "title": "Budget draft attached",
+  "type": "rzn.item/v2",
+  "url": "https://app.slack.com/client/T0FIXTURE/C02PRIVATE/thread/C02PRIVATE-1764690000.000100"
+}
