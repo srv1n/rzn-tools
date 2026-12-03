@@ -12,7 +12,10 @@ use std::sync::OnceLock;
 /// Query parameters never recorded or matched.
 const SECRET_PARAMS: [&str; 3] = ["token", "client_secret", "code"];
 /// Object keys whose text names a person; the scrubber blanks them.
-const NAME_KEYS: [&str; 9] = [
+const NAME_KEYS: [&str; 12] = [
+    "username",
+    "global_name",
+    "nick",
     "real_name",
     "real_name_normalized",
     "display_name",
@@ -143,7 +146,7 @@ impl Recording {
 fn token_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"xox[a-z]-[A-Za-z0-9-]{6,}|xapp-[A-Za-z0-9-]{6,}|Bearer [A-Za-z0-9._~+/-]{8,}")
+        Regex::new(r"xox[a-z]-[A-Za-z0-9-]{6,}|xapp-[A-Za-z0-9-]{6,}|Bearer [A-Za-z0-9._~+/-]{8,}|Bot [A-Za-z0-9._-]{20,}|[MNO][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}")
             .expect("token pattern")
     })
 }

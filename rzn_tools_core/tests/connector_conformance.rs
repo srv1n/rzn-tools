@@ -8,6 +8,7 @@
 #![cfg_attr(
     not(any(
         feature = "slack",
+        feature = "discord",
         // new-connector: feature
     )),
     expect(dead_code, reason = "the harness runs only with a kit connector's feature")
@@ -35,6 +36,7 @@ macro_rules! conformance {
 }
 
 conformance!("slack", slack);
+conformance!("discord", discord);
 // new-connector: conformance
 
 fn fixtures(name: &str) -> PathBuf {
@@ -186,7 +188,9 @@ fn check_shape(shape: Shape, item: &Item) -> Result<(), String> {
             if item.blocks.is_empty() {
                 return Err("a conversation item has no blocks".into());
             }
-            let tree = item.blocks.iter().any(|b| b.parent.is_some());
+            // A tree (a `comment` answers a `post`) opens with its post; a flat item may still
+            // link some of its messages.
+            let tree = item.blocks.iter().any(|b| b.kind == "comment");
             if tree && item.blocks[0].kind != "post" {
                 return Err("a tree has no post root first".into());
             }

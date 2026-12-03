@@ -42,6 +42,8 @@ enum Transport {
 pub struct SourceHttp {
     transport: Transport,
     gap: Duration,
+    /// The `Authorization` scheme the token goes under: `Bearer`, or `Bot` for Discord.
+    scheme: &'static str,
 }
 
 /// One answered request.
@@ -67,7 +69,14 @@ impl SourceHttp {
                 record_dir,
             },
             gap: gap_for(rate),
+            scheme: "Bearer",
         }
+    }
+
+    /// Sends the token as `Authorization: <scheme> <token>` instead of `Bearer`.
+    pub fn with_scheme(mut self, scheme: &'static str) -> Self {
+        self.scheme = scheme;
+        self
     }
 
     /// Answers from `recording` only; no network, no credentials.
@@ -75,6 +84,7 @@ impl SourceHttp {
         Self {
             transport: Transport::Replay(Arc::new(Mutex::new(recording))),
             gap: Duration::ZERO,
+            scheme: "Bearer",
         }
     }
 
@@ -153,8 +163,8 @@ impl SourceHttp {
                     .map_err(|e| failure(GetErrorClass::Permanent, None, format!("{url}: {e}")))?;
                 let mut headers = HeaderMap::new();
                 if let Some(token) = token {
-                    let value =
-                        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    let value = HeaderValue::from_str(&format!("{} {token}", self.scheme))
+                        .map_err(|_| {
                             failure(
                                 GetErrorClass::Permanent,
                                 Some(AUTH_FAILED),

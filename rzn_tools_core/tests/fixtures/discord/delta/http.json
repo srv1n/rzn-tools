@@ -1,0 +1,303 @@
+{
+  "recorded_at": 1764806400.0,
+  "hand_built": true,
+  "note": "hand-built from Discord's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test server",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/roles",
+      "query": {},
+      "status": 200,
+      "body": [
+        {
+          "id": "900000000000000001",
+          "name": "@everyone",
+          "permissions": "66560"
+        },
+        {
+          "id": "900000000000000021",
+          "name": "mods",
+          "permissions": "0"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/channels",
+      "query": {},
+      "status": 200,
+      "body": [
+        {
+          "id": "900000000000000011",
+          "type": 0,
+          "guild_id": "900000000000000001",
+          "name": "general",
+          "permission_overwrites": []
+        },
+        {
+          "id": "900000000000000012",
+          "type": 0,
+          "guild_id": "900000000000000001",
+          "name": "secret-proj",
+          "permission_overwrites": [
+            {
+              "id": "900000000000000001",
+              "type": 0,
+              "allow": "0",
+              "deny": "1024"
+            },
+            {
+              "id": "900000000000000021",
+              "type": 0,
+              "allow": "1024",
+              "deny": "0"
+            },
+            {
+              "id": "1077",
+              "type": 1,
+              "allow": "1024",
+              "deny": "0"
+            }
+          ]
+        },
+        {
+          "id": "900000000000000090",
+          "type": 2,
+          "guild_id": "900000000000000001",
+          "name": "Lounge",
+          "permission_overwrites": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/threads/active",
+      "query": {},
+      "status": 200,
+      "body": {
+        "threads": [
+          {
+            "id": "1445271594598400000",
+            "type": 11,
+            "guild_id": "900000000000000001",
+            "parent_id": "900000000000000011",
+            "name": "Deploy on Friday",
+            "owner_id": "1002",
+            "message_count": 3,
+            "total_message_sent": 4,
+            "last_message_id": "1445732968038400000",
+            "thread_metadata": {
+              "archived": false,
+              "auto_archive_duration": 1440,
+              "archive_timestamp": "2025-12-02T04:33:20.000000+00:00",
+              "locked": false
+            }
+          }
+        ],
+        "members": []
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000011/threads/archived/public",
+      "query": {
+        "limit": "100"
+      },
+      "status": 200,
+      "body": {
+        "threads": [],
+        "members": [],
+        "has_more": false
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000011/messages",
+      "query": {
+        "limit": "100",
+        "after": "1442666092953600000"
+      },
+      "status": 200,
+      "body": [
+        {
+          "id": "1445691024998400000",
+          "type": 0,
+          "content": "new message",
+          "timestamp": "2025-12-03T08:20:00.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1003",
+            "username": "carol",
+            "global_name": "Carol"
+          },
+          "mentions": [],
+          "attachments": []
+        },
+        {
+          "id": "1445397423718400000",
+          "type": 0,
+          "content": "standup notes for <@1001>",
+          "timestamp": "2025-12-02T12:53:20.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1002",
+            "username": "bob",
+            "global_name": "Bob"
+          },
+          "mentions": [
+            {
+              "id": "1001",
+              "username": "alice",
+              "global_name": "Alice"
+            }
+          ],
+          "attachments": []
+        },
+        {
+          "id": "1445271594598400000",
+          "type": 0,
+          "content": "Who owns the deploy on Friday?",
+          "timestamp": "2025-12-02T04:33:20.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1002",
+            "username": "bob",
+            "global_name": "Bob"
+          },
+          "mentions": [],
+          "attachments": [],
+          "thread": {
+            "id": "1445271594598400000",
+            "type": 11
+          }
+        },
+        {
+          "id": "1445229651558400000",
+          "type": 0,
+          "content": "morning",
+          "timestamp": "2025-12-02T01:46:40.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1002",
+            "username": "bob",
+            "global_name": "Bob"
+          },
+          "mentions": [],
+          "attachments": []
+        },
+        {
+          "id": "1445063976550400000",
+          "type": 19,
+          "content": "yes",
+          "timestamp": "2025-12-01T14:48:20.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1002",
+            "username": "bob",
+            "global_name": "Bob"
+          },
+          "mentions": [],
+          "attachments": [],
+          "message_reference": {
+            "message_id": "1445061879398400000",
+            "channel_id": "900000000000000011"
+          }
+        },
+        {
+          "id": "1445061879398400000",
+          "type": 0,
+          "content": "lunch at noon?",
+          "timestamp": "2025-12-01T14:40:00.000000+00:00",
+          "edited_timestamp": "2025-12-01T14:41:40.000000+00:00",
+          "author": {
+            "id": "1001",
+            "username": "alice",
+            "global_name": "Alice"
+          },
+          "mentions": [],
+          "attachments": []
+        },
+        {
+          "id": "1444894107238400000",
+          "type": 7,
+          "content": "",
+          "timestamp": "2025-12-01T03:33:20.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1002",
+            "username": "bob",
+            "global_name": "Bob"
+          },
+          "mentions": [],
+          "attachments": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000012/threads/archived/public",
+      "query": {
+        "limit": "100"
+      },
+      "status": 200,
+      "body": {
+        "threads": [],
+        "members": [],
+        "has_more": false
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000012/messages",
+      "query": {
+        "limit": "100",
+        "after": "1442666092953600000"
+      },
+      "status": 200,
+      "body": [
+        {
+          "id": "1445103822438400000",
+          "type": 0,
+          "content": "kickoff tomorrow",
+          "timestamp": "2025-12-01T17:26:40.000000+00:00",
+          "edited_timestamp": null,
+          "author": {
+            "id": "1003",
+            "username": "carol",
+            "global_name": "Carol"
+          },
+          "mentions": [],
+          "attachments": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/roles",
+      "query": {},
+      "status": 200,
+      "body": [
+        {
+          "id": "900000000000000001",
+          "name": "@everyone",
+          "permissions": "66560"
+        },
+        {
+          "id": "900000000000000021",
+          "name": "mods",
+          "permissions": "0"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/1445439366758400000",
+      "query": {},
+      "status": 404,
+      "body": {
+        "message": "Unknown Channel",
+        "code": 10003
+      }
+    }
+  ]
+}

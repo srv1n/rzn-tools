@@ -46,7 +46,7 @@ A source connector is a thin mapping on the connector kit (backend
 - `server-full` enables the portable server set.
 - `all-connectors` adds Telegram and macOS connectors.
 - `desktop-full` adds browser-profile import.
-- Discord is an explicit feature.
+- `discord` is in the server set (the backend's connector kit source).
 
 ## Public web and social data
 
@@ -62,7 +62,7 @@ A source connector is a thin mapping on the connector kit (backend
 | `x` | Official X API reads and writes | Auth and provider access levels apply. |
 | `linkedin` | Identity, post, token, and raw API operations | An imported token is required. |
 | `slack` | Channel, message, file, and user reads; as a source, `describe`, `list` (threads and channel days, delta with `since`), `get` and `principals` (private-channel members with their emails) | The connector does not send messages. Fixtures are hand-built until a test workspace is recorded. |
-| `discord` | Server reads, ingest windows, and message send | A bot token is required. |
+| `discord` | Server, channel and message reads and message send; as a source, `describe`, `list` (threads and channel days over the `after` snowflake, delta with `since`), `get` and `principals` (roles that channel permissions name, with their members) | A bot token (`Authorization: Bot`) with View Channels, Read Message History and the Message Content and Server Members intents. Reads go through `SourceHttp`; items carry the channel's permissions as `acl`. Fixtures are hand-built until a test server is recorded. |
 | `telegram` | Login, dialog, message, search, and send | Login state stays in the process. |
 | `whatsapp` | Local WuzAPI sidecar and message operations | The sidecar is unofficial. |
 
@@ -164,7 +164,7 @@ scheme and host, never its credentials.
 and owns the shared `proxy_url` field. A test there fails on a client built anywhere else.
 Exempt: `whatsapp`, which talks to its local WuzAPI bridge. Connectors whose provider SDK has
 its own HTTP stack do not use the proxy yet: `github` (octocrab calls), `microsoft` (Graph SDK
-calls), the `google-*` connectors, `discord`, `telegram`, `imap` and `smtp`.
+calls), the `google-*` connectors, `telegram`, `imap` and `smtp`.
 
 ## Change a connector
 
@@ -178,7 +178,8 @@ calls), the `google-*` connectors, `discord`, `telegram`, `imap` and `smtp`.
 6. Update this page when public scope changes.
 7. Set every `rzn.item/v2` item's `audience`: `.public()` for what the author showed to everyone,
    `Audience::Restricted` for direct messages, private groups, connections-only posts and personal
-   data. An item that does not say is restricted, and a shared index refuses it. Discord and CalDAV
-   items are restricted; every other connector's are public.
+   data. An item that does not say is restricted, and a shared index refuses it. CalDAV
+   items are restricted; every other connector's are public. A kit source (Slack, Discord) sets an
+   `acl` instead, and its items are never public.
 
 Do not add a second name for the same connector or tool.

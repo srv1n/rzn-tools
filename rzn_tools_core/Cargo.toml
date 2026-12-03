@@ -56,7 +56,6 @@ imap-proto = { version = "0.16.6", optional = true }
 mailparse = { version = "0.16.1", optional = true }
 lettre = { version = "0.11.19", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"], optional = true }
 octocrab = { version = "0.32.0", optional = true }
-serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "rustls_backend", "model"], optional = true }
 feed-rs = { version = "1.5", optional = true }
 lopdf = { version = "0.36", default-features = false, optional = true }
 grammers-client = { version = "0.8.1", optional = true }
@@ -95,7 +94,7 @@ server-connectors = [
     "semantic-scholar", "web", "x-api", "scihub", "imap", "smtp", "caldav",
     "microsoft-graph", "google-drive", "google-gmail", "google-calendar", "google-people",
     "google-search-console", "bing-webmaster-tools", "linkedin",
-    "slack", "github", "atlassian",
+    "slack", "discord", "github", "atlassian",
     "openai-search", "anthropic-search", "gemini-search", "perplexity-search",
     "xai-search", "exa-search", "firecrawl-search", "serper-search", "tavily-search", "serpapi-search",
     "parallel-search",
@@ -109,7 +108,7 @@ rss = ["dep:feed-rs", "dep:scraper"]
 weather = []
 polymarket = []
 kalshi = []
-discord = ["dep:serenity"]
+discord = []
 google-scholar = ["dep:scraper"]
 youtube = []
 reddit = []

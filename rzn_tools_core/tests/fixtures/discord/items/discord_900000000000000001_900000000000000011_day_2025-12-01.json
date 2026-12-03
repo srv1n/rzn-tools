@@ -1,0 +1,50 @@
+{
+  "acl": {
+    "inherited_from": "900000000000000011",
+    "principals": [
+      {
+        "directory": "900000000000000001",
+        "display": "guild members",
+        "id": "900000000000000001",
+        "kind": "everyone_internal"
+      }
+    ]
+  },
+  "author": {
+    "id": "1001",
+    "name": "Alice"
+  },
+  "blocks": [
+    {
+      "fields": {
+        "edited_at": "2025-12-01T14:41:40.000000+00:00"
+      },
+      "id": "1445061879398400000",
+      "kind": "message",
+      "text": "lunch at noon?"
+    },
+    {
+      "author": {
+        "id": "1002",
+        "name": "Bob"
+      },
+      "id": "1445063976550400000",
+      "kind": "message",
+      "parent": "1445061879398400000",
+      "published_at": "2025-12-01T14:48:20.000000Z",
+      "text": "yes"
+    }
+  ],
+  "key": "discord:900000000000000001:900000000000000011:day:2025-12-01",
+  "kind": "channel_day",
+  "marker": "n=2;e=1764600500000000",
+  "published_at": "2025-12-01T14:40:00.000000Z",
+  "published_in": {
+    "id": "900000000000000011",
+    "name": "#general",
+    "url": "https://discord.com/channels/900000000000000001/900000000000000011"
+  },
+  "title": "#general 2025-12-01",
+  "type": "rzn.item/v2",
+  "url": "https://discord.com/channels/900000000000000001/900000000000000011"
+}

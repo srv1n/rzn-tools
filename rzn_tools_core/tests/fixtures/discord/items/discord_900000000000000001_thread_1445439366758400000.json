@@ -1,0 +1,59 @@
+{
+  "acl": {
+    "inherited_from": "900000000000000012",
+    "principals": [
+      {
+        "directory": "900000000000000001",
+        "display": "mods",
+        "id": "900000000000000021",
+        "kind": "group"
+      },
+      {
+        "directory": "900000000000000001",
+        "id": "1077",
+        "kind": "user"
+      }
+    ]
+  },
+  "author": {
+    "id": "1001",
+    "name": "Alice"
+  },
+  "blocks": [
+    {
+      "attachments": [
+        {
+          "id": "800000000000000001",
+          "kind": "document",
+          "title": "budget.xlsx"
+        }
+      ],
+      "id": "1445439366758400000",
+      "kind": "post",
+      "text": "Budget draft attached"
+    },
+    {
+      "author": {
+        "id": "1003",
+        "name": "Carol"
+      },
+      "id": "1445441463910400000",
+      "kind": "comment",
+      "parent": "1445439366758400000",
+      "published_at": "2025-12-02T15:48:20.000000Z",
+      "text": "looks good"
+    }
+  ],
+  "key": "discord:900000000000000001:thread:1445439366758400000",
+  "kind": "thread",
+  "marker": "n=1;l=1445441463910400000",
+  "published_at": "2025-12-02T15:40:00.000000Z",
+  "published_in": {
+    "id": "900000000000000012",
+    "name": "#secret-proj",
+    "url": "https://discord.com/channels/900000000000000001/900000000000000012"
+  },
+  "title": "Budget",
+  "type": "rzn.item/v2",
+  "url": "https://discord.com/channels/900000000000000001/1445439366758400000"
+}

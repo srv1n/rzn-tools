@@ -1,0 +1,143 @@
+{
+  "recorded_at": 1764806400.0,
+  "hand_built": true,
+  "note": "hand-built from Discord's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test server",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/roles",
+      "query": {},
+      "status": 200,
+      "body": [
+        {
+          "id": "900000000000000001",
+          "name": "@everyone",
+          "permissions": "66560"
+        },
+        {
+          "id": "900000000000000021",
+          "name": "mods",
+          "permissions": "0"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/channels",
+      "query": {},
+      "status": 200,
+      "body": [
+        {
+          "id": "900000000000000011",
+          "type": 0,
+          "guild_id": "900000000000000001",
+          "name": "general",
+          "permission_overwrites": []
+        },
+        {
+          "id": "900000000000000012",
+          "type": 0,
+          "guild_id": "900000000000000001",
+          "name": "secret-proj",
+          "permission_overwrites": [
+            {
+              "id": "900000000000000001",
+              "type": 0,
+              "allow": "0",
+              "deny": "1024"
+            },
+            {
+              "id": "900000000000000021",
+              "type": 0,
+              "allow": "1024",
+              "deny": "0"
+            },
+            {
+              "id": "1077",
+              "type": 1,
+              "allow": "1024",
+              "deny": "0"
+            }
+          ]
+        },
+        {
+          "id": "900000000000000090",
+          "type": 2,
+          "guild_id": "900000000000000001",
+          "name": "Lounge",
+          "permission_overwrites": []
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/members",
+      "query": {
+        "limit": "1000",
+        "after": "0"
+      },
+      "status": 200,
+      "body": [
+        {
+          "user": {
+            "id": "1001",
+            "username": "alice",
+            "global_name": "Alice"
+          },
+          "nick": null,
+          "roles": [],
+          "joined_at": "2023-11-14T22:13:20.000000+00:00"
+        },
+        {
+          "user": {
+            "id": "1077",
+            "username": "dana",
+            "global_name": "Dana"
+          },
+          "nick": null,
+          "roles": [
+            "900000000000000021"
+          ],
+          "joined_at": "2023-11-14T22:13:20.000000+00:00"
+        },
+        {
+          "user": {
+            "id": "1079",
+            "username": "frank",
+            "global_name": "Frank"
+          },
+          "nick": null,
+          "roles": [
+            "900000000000000021"
+          ],
+          "joined_at": "2023-11-14T22:13:20.000000+00:00"
+        },
+        {
+          "user": {
+            "id": "1080",
+            "username": "gina",
+            "global_name": "Gina"
+          },
+          "nick": null,
+          "roles": [
+            "900000000000000021"
+          ],
+          "joined_at": "2023-11-14T22:13:20.000000+00:00"
+        },
+        {
+          "user": {
+            "id": "1081",
+            "username": "robot",
+            "global_name": "Robot",
+            "bot": true
+          },
+          "nick": null,
+          "roles": [
+            "900000000000000021"
+          ],
+          "joined_at": "2023-11-14T22:13:20.000000+00:00"
+        }
+      ]
+    }
+  ]
+}

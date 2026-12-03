@@ -1,0 +1,47 @@
+{
+  "acl": {
+    "inherited_from": "900000000000000011",
+    "principals": [
+      {
+        "directory": "900000000000000001",
+        "display": "guild members",
+        "id": "900000000000000001",
+        "kind": "everyone_internal"
+      }
+    ]
+  },
+  "author": {
+    "id": "1002",
+    "name": "Bob"
+  },
+  "blocks": [
+    {
+      "id": "1445229651558400000",
+      "kind": "message",
+      "text": "morning"
+    },
+    {
+      "fields": {
+        "mentions": [
+          "1001"
+        ]
+      },
+      "id": "1445397423718400000",
+      "kind": "message",
+      "published_at": "2025-12-02T12:53:20.000000Z",
+      "text": "standup notes for @Alice"
+    }
+  ],
+  "key": "discord:900000000000000001:900000000000000011:day:2025-12-02",
+  "kind": "channel_day",
+  "marker": "n=2;e=1764680000000000",
+  "published_at": "2025-12-02T01:46:40.000000Z",
+  "published_in": {
+    "id": "900000000000000011",
+    "name": "#general",
+    "url": "https://discord.com/channels/900000000000000001/900000000000000011"
+  },
+  "title": "#general 2025-12-02",
+  "type": "rzn.item/v2",
+  "url": "https://discord.com/channels/900000000000000001/900000000000000011"
+}

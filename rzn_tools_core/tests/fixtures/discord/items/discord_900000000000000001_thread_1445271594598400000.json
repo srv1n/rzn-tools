@@ -1,0 +1,62 @@
+{
+  "acl": {
+    "inherited_from": "900000000000000011",
+    "principals": [
+      {
+        "directory": "900000000000000001",
+        "display": "guild members",
+        "id": "900000000000000001",
+        "kind": "everyone_internal"
+      }
+    ]
+  },
+  "author": {
+    "id": "1002",
+    "name": "Bob"
+  },
+  "blocks": [
+    {
+      "id": "1445271594598400000",
+      "kind": "post",
+      "text": "Who owns the deploy on Friday?"
+    },
+    {
+      "author": {
+        "id": "1001",
+        "name": "Alice"
+      },
+      "id": "1445273691750400000",
+      "kind": "comment",
+      "parent": "1445271594598400000",
+      "published_at": "2025-12-02T04:41:40.000000Z",
+      "text": "I do. Runbook is https://wiki.example.com/deploy"
+    },
+    {
+      "counts": {
+        "reactions": 1
+      },
+      "fields": {
+        "mentions": [
+          "1001"
+        ]
+      },
+      "id": "1445275788902400000",
+      "kind": "comment",
+      "parent": "1445273691750400000",
+      "published_at": "2025-12-02T04:50:00.000000Z",
+      "text": "thanks @Alice"
+    }
+  ],
+  "key": "discord:900000000000000001:thread:1445271594598400000",
+  "kind": "thread",
+  "marker": "n=2;l=1445275788902400000",
+  "published_at": "2025-12-02T04:33:20.000000Z",
+  "published_in": {
+    "id": "900000000000000011",
+    "name": "#general",
+    "url": "https://discord.com/channels/900000000000000001/900000000000000011"
+  },
+  "title": "Deploy on Friday",
+  "type": "rzn.item/v2",
+  "url": "https://discord.com/channels/900000000000000001/1445271594598400000"
+}

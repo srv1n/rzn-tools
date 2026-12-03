@@ -1,0 +1,19 @@
+{
+  "recorded_at": 1764720000.0,
+  "hand_built": true,
+  "note": "hand-built from Discord's documented response shapes, not recorded; replace with an RZN_RECORD recording from a test server",
+  "exchanges": [
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/guilds/900000000000000001/roles",
+      "query": {},
+      "status": 429,
+      "body": {
+        "message": "You are being rate limited.",
+        "retry_after": 45.0,
+        "global": false
+      },
+      "retry_after": 45
+    }
+  ]
+}
