@@ -43,6 +43,7 @@ base64 = "0.22.1"
 hmac = { version = "0.12.1", optional = true }
 sha1 = { version = "0.10.6", optional = true }
 sha2 = { version = "0.10", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 flate2 = { version = "1.1.5", default-features = false, features = ["rust_backend"], optional = true }
 jsonwebtoken = { version = "9.3.1", default-features = false, features = ["use_pem"], optional = true }
 uuid = { version = "1.11", features = ["v4"], optional = true }
@@ -162,7 +163,7 @@ bing-webmaster-tools = []
 linkedin = ["dep:jsonwebtoken"]
 
 # Local filesystem connector
-localfs = ["dep:lopdf", "dep:zip", "dep:quick-xml", "dep:scraper", "dep:htmd"]
+localfs = ["dep:lopdf", "dep:zip", "dep:quick-xml", "dep:scraper", "dep:htmd", "dep:sha2", "dep:unicode-normalization"]
 
 # Local-only browser profile import. This is never enabled by connector
 # features so server and default builds remain portable.

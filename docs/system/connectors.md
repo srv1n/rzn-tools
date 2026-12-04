@@ -139,7 +139,7 @@ Apple Search Ads uses the provider path `/api/v5`. This is an Apple API identifi
 
 | Name | Scope | Main risk or limit |
 | --- | --- | --- |
-| `localfs` | File list, metadata, extraction, structure, section, and search | No root allowlist or path sandbox. |
+| `localfs` | File list, metadata, extraction, structure, section, and search; as a source, `describe`, `list` and `get` (`rzn.item/v2`, one `file` document item per file, full listing) | No root allowlist or path sandbox. The item key is the path below the `path` folder (`/` separators, Unicode NFC, case kept); the version is the SHA-256 of the bytes (`document.sha256`); the folder location is never in a key. Hidden files are listed, symlinks followed. |
 | `macos` | Scripts, Shortcuts, clipboard, notification, and Finder | Commands can change local state. |
 | `spotlight` | Metadata search and reads | macOS only. |
 | `apple-mail` | Mail reads, draft, and send | macOS permission required. |

@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::ConnectorError;
-use crate::utils::structured_result_with_text;
+use crate::utils::{structured_result, structured_result_with_text};
 use crate::Connector;
 use htmd::HtmlToMarkdown;
 use rmcp::model::*;
 
 mod extractors;
+mod item_v2;
 mod types;
 
 pub use extractors::{detect_file_type, get_extractor_for_path, Extractor};
@@ -436,7 +437,7 @@ impl Connector for LocalFsConnector {
         &self,
         _request: Option<PaginatedRequestParam>,
     ) -> Result<ListToolsResult, ConnectorError> {
-        let tools = vec![
+        let mut tools = vec![
             Tool {
                 name: Cow::Borrowed("list_files"),
                 title: None,
@@ -636,6 +637,7 @@ document. Example: path=\"~/spec.pdf\" query=\"threat model\" context_lines=2.",
                 icons: None,
             },
         ];
+        tools.extend(item_v2::tools());
 
         Ok(ListToolsResult {
             tools,
@@ -651,6 +653,9 @@ document. Example: path=\"~/spec.pdf\" query=\"threat model\" context_lines=2.",
         let args = request.arguments.unwrap_or_default();
 
         match name {
+            "describe" => structured_result(&item_v2::description()),
+            "list" => structured_result(&item_v2::list(&args).await?),
+            "get" => structured_result(&item_v2::get(&args).await?),
             "list_files" => self.list_files(&args).await,
             "get_file_info" => self.get_file_info(&args).await,
             "extract_text" => self.extract_text(&args).await,
