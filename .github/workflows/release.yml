@@ -69,7 +69,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.binary }}"
           Compress-Archive -Path "dist/${{ matrix.binary }}" -DestinationPath "dist/rzn-tools-${env:RELEASE_TAG}-${{ matrix.target }}.zip" -Force
           Remove-Item "dist/${{ matrix.binary }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
           path: dist/*
@@ -92,7 +92,7 @@ jobs:
           cp -R resources dist/share/rzn-tools/
           cp -R examples dist/share/rzn-tools/
           tar -C dist -czf "dist/rzn-tools-workflows-${RELEASE_TAG}.tar.gz" share
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: workflows
           path: dist/rzn-tools-workflows-${{ env.RELEASE_TAG }}.tar.gz
