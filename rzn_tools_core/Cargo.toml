@@ -58,7 +58,7 @@ mailparse = { version = "0.16.1", optional = true }
 lettre = { version = "0.11.19", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"], optional = true }
 octocrab = { version = "0.32.0", optional = true }
 feed-rs = { version = "1.5", optional = true }
-lopdf = { version = "0.36", default-features = false, optional = true }
+lopdf = { version = "0.42", default-features = false, optional = true }
 grammers-client = { version = "0.8.1", optional = true }
 grammers-mtsender = { version = "0.8.1", optional = true }
 grammers-session = { version = "0.8.0", optional = true }
