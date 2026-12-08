@@ -1,53 +1,42 @@
-# Repository Guidelines
+# rzn-tools — agent bootstrap
 
-## Project Structure & Module Organization
-- `rzn_tools_core/` contains the core library, connector trait, registry, and shared utilities.
-- `rzn_tools_cli/` is the CLI binary; `rzn_tools_mcp/` is the MCP server binary.
-- `docs/system/` is the product documentation corpus; `packaging/` includes install scripts.
-- `vendor/` contains vendored dependencies; config lives in `Cargo.toml`, `.cargo/config.toml`, `clippy.toml`, and `rustfmt.toml`.
+Map: `docs/system/INDEX.md`. Search: `tusker docs find <terms>`. Commands and source map:
+`docs/system/development.md`.
 
-## Build, Test, and Development Commands
-- All Rust compilation, from the main checkout or any worktree, MUST use a `make` target. Do not invoke `cargo build`, `cargo test`, `cargo check`, `cargo clippy`, `cargo doc`, or `cargo run` directly.
-- Make targets require `sccache`; its shared user-level cache lets independent worktrees reuse compiled artifacts. Install it once with `cargo install sccache --locked`.
-- Debug/release builds: `make build CARGO_ARGS="-p rzn_tools_cli"` / `make build-release CARGO_ARGS="-p rzn_tools_cli --features server-full"`.
-- Feature-scoped release build: `make build-release CARGO_ARGS="-p rzn_tools_cli --features youtube,hackernews"`.
-- Run CLI/MCP: `make run CARGO_ARGS="-p rzn_tools_cli -- list"` / `make run CARGO_ARGS="-p rzn_tools_mcp"`.
-- Lint and format: `make fmt`, `make clippy CARGO_ARGS="--all-targets --all-features -- -D warnings"`.
-- Full test suite: `make test CARGO_ARGS="--workspace"`.
+## Builds
+- Every Rust build, check, test, lint, format, doc build and run goes through a Make target
+  (`make help`); the Makefile owns `sccache`. Pass crates and features in `CARGO_ARGS`, e.g.
+  `make test CARGO_ARGS="-p rzn_tools_core"`.
+- Start with the smallest check that covers the change; the full path (`make fmt-check`,
+  `make clippy`, `make test`, `make doc`) is for releases and changes across core, CLI and MCP.
 
-## Coding Style & Naming Conventions
-- Rust formatting is enforced by `rustfmt` with 100-char line width and grouped imports (std/external/crate).
-- Clippy uses pedantic lints; warnings are treated as errors.
-- Connector modules live under `rzn_tools_core/src/connectors/` and should follow existing connector naming patterns.
+## Standing rulings
+- **Personal data:** reading real mail, notes, messages, reminders, contacts or other personal data
+  through a connector needs Sarav's explicit permission. Without it, build the code and hand him the
+  exact test command.
+- **Docs:** a change to public behaviour updates its page in `docs/system/` (connectors, cli, mcp,
+  security).
 
-## Testing Guidelines
-- Add unit tests for new logic; integration tests where applicable.
-- Mock external API calls in tests; avoid real network calls in CI.
-- Ensure docs build cleanly: `RUSTDOCFLAGS="-D warnings" make doc CARGO_ARGS="--workspace"`.
+## Read before you act
+| Before | Read |
+|---|---|
+| Changing the runtime, a connector, the CLI or MCP server | `.agents/skills/rzn-tools/SKILL.md` |
+| Changing an agent-facing tool contract | `.claude/skills/tool-design/SKILL.md` |
+| Building or publishing the plugin bundle | `.agents/skills/rzn-tools/references/plugin-release.md`: done means published and verified locally, then on cloud |
+| Shipping a feature or learning a usage number | update `DOSSIER.md` this session |
 
-## Commit & Pull Request Guidelines
-- CONTRIBUTING.md requests Conventional Commits (e.g., `feat:`, `fix:`, `docs:`); prefer this format for new work.
-- PRs should include a clear description, updated docs if needed, and pass fmt/clippy/tests/docs.
-- Update `docs/system/` for user-facing behavior.
+<!-- tusker:epic-index:begin -->
+## Tusker
 
-## Security & Configuration Tips
-- Use `.env.example` as the template; avoid committing secrets. Dependency checks use `cargo audit` and `cargo deny check`.
+Before answering how or why, run `tusker docs find <2-4 keywords>` and read the hit before grepping code.
 
-## Agent-Specific Instructions
-- Do not access personal-data connectors (mail, notes, messages, reminders, contacts) without explicit user permission.
-- When testing such connectors, provide commands for the user to run and wait for their feedback.
+Use the `tusker` skill for tracked work. Project knowledge lives in `docs/system/`: map `docs/system/INDEX.md`, search `tusker docs find <terms>` (a weak hit prints the docs tree).
 
-## Plugin Release Requirement
-
-If the task includes building or publishing the `rzn-tools` plugin bundle, release
-completion also requires backend notification using the contract documented at:
-
-- `/Users/sarav/Downloads/side/rzn/backend/docs/runbook/plugin_team_release_guide.md`
-
-For plugin release work:
-
-- Building a ZIP alone is not enough.
-- Notify the backend through the release registration and catalog publish API flow.
-- Publish to local `http://localhost:8082` first, then cloud `https://cloud.rzn.ai`, unless the user explicitly says otherwise.
-- The release script accepts `local`, `cloud`, or `all` targets.
-- If local or cloud publish fails at any stage, stop and report exactly what failed.
+- Pick work with `tusker list --next`; read the whole ticket with `tusker show <TASK-ID>`, never through `head` or `tail`: its header counts the rows and checks, and it ends with `end of ticket` or a `+N lines` footer (neither means it was cut; rerun it).
+- Run `tusker start <TASK-ID> --by agent:<you>` when you begin (status views show it as running). Implement it yourself and commit, then run `tusker done <TASK-ID> --by agent:<you>`. Run the checks yourself first; `done` reruns nothing, records them as passing at your HEAD, lists every acceptance row with its proof (an UNPROVEN row is not done) and closes the task (or sends it to review when a requirement has no proof). Never launch a daemon or a nested worker.
+- Handing a task to a subagent: pass the task ID and have it run `tusker show <TASK-ID>` itself and read all of it; never paraphrase the ticket. A report is not the ticket: compare it with the rows `tusker show` prints before you accept the work.
+- A person is needed only for credentials, OAuth or account access, payment, or a destructive external action: add a gate with `tusker new gate --blocks <TASK-ID>` and continue other work.
+- Do not read `.tusker/events`, `_generated`, `attempts`, `evidence`, `Attachments`, raw logs, or full task files unless the task requires it.
+- Put noisy logs in `.tusker/scratch/<TASK-ID>/`; `tusker gc` reclaims a task's scratch 7 days after it closes.
+- Record concise Tusker/product friction with `tusker feedback add`; skip routine progress reports.
+<!-- tusker:epic-index:end -->
