@@ -28,7 +28,7 @@ regex = { version = "1.11.3", default-features = false, features = [
 ] }
 chrono = { version = "0.4.41", default-features = false, features = ["std", "clock"] }
 url = { version = "2.5.7", default-features = false, features = ["serde"] }
-rmcp = "0.8.0"
+rmcp = "3.12.1"
 
 # Data source specific (mark connector deps optional)
 # Using forked rookie with rusqlite compatible with libsqlite3-sys v0.30 (for sqlx compatibility)
