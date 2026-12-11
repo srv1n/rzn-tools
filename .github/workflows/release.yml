@@ -53,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: mozilla-actions/sccache-action@v0.0.10
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
       - run: make build-release CARGO_ARGS="--target ${{ matrix.target }} -p rzn_tools_cli ${{ matrix.features }}"
       - if: matrix.archive_kind == 'tar.gz'
@@ -83,7 +83,7 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.10
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
       - run: make build-release CARGO_ARGS="-p rzn_tools_core --features examples,server-full --examples"
       - run: make test CARGO_ARGS="-p rzn_tools_core --test system_metadata_conformance"
