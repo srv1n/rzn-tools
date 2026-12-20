@@ -198,6 +198,9 @@ pub struct AlgoliaHit {
     pub story_title: Option<String>,
     pub story_url: Option<String>,
     pub children: Option<Vec<i64>>,
+    /// Comment count of a story hit (Algolia's `num_comments`). A change hint, nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_comments: Option<i64>,
 }
 
 impl AlgoliaHit {

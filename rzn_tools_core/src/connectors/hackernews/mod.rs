@@ -9,7 +9,7 @@ use crate::auth::AuthDetails;
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
 use crate::ingest::{self, OutputFormat};
-use crate::item::{ItemsPage, Listing};
+use crate::item::{GetError, GetErrorClass, ItemsPage, Listing, StopReason};
 use crate::utils::{html_to_text, structured_result, structured_result_with_text};
 use crate::Connector;
 use crate::{URLParamExtraction, URLPatternSpec};
@@ -972,6 +972,92 @@ pub struct BannerLink {
 }
 
 // Remove AlgoliaHit and related structs
+
+/// How a Hacker News request failed, kept typed so an item_v2 call can say transient,
+/// rate_limited or permanent. Anywhere else it becomes the same `ConnectorError::Other` text as
+/// before.
+#[derive(Debug, Clone)]
+pub(super) enum HnFetchError {
+    Status {
+        status: u16,
+        retry_after_s: Option<u64>,
+        body: String,
+    },
+    /// The request never got an answer: a timeout, a refused or dropped connection.
+    Transport(String),
+    /// The answer started and its body could not be read.
+    Body(String),
+    /// A 200 whose body is not the expected JSON.
+    Parse(String),
+}
+
+impl HnFetchError {
+    fn transport(error: reqwest::Error) -> Self {
+        Self::Transport(error.to_string())
+    }
+
+    pub(super) fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// 429 is rate_limited (with `Retry-After` seconds when sent); 5xx, timeouts, transport and
+    /// unreadable bodies are transient; any other 4xx is permanent.
+    pub(super) fn to_get_error(&self) -> GetError {
+        let (class, retry_after_s, code) = match self {
+            Self::Status {
+                status: 429,
+                retry_after_s,
+                ..
+            } => (
+                GetErrorClass::RateLimited,
+                *retry_after_s,
+                "http_429".to_string(),
+            ),
+            Self::Status { status, .. } if *status >= 500 => {
+                (GetErrorClass::Transient, None, format!("http_{status}"))
+            }
+            Self::Status { status, .. } => {
+                (GetErrorClass::Permanent, None, format!("http_{status}"))
+            }
+            Self::Transport(_) => (GetErrorClass::Transient, None, "transport".to_string()),
+            Self::Body(_) | Self::Parse(_) => {
+                (GetErrorClass::Transient, None, "bad_body".to_string())
+            }
+        };
+        GetError {
+            class,
+            retry_after_s,
+            code: Some(code),
+            message: Some(self.text()),
+        }
+    }
+}
+
+impl HnFetchError {
+    fn text(&self) -> String {
+        match self {
+            Self::Status { status, body, .. } => {
+                let status = reqwest::StatusCode::from_u16(*status)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| status.to_string());
+                format!("HTTP error {}: {}", status, body)
+            }
+            Self::Transport(e) => format!("Request error: {}", e),
+            Self::Body(e) => format!("Response error: {}", e),
+            Self::Parse(e) => format!("JSON parse error: {}", e),
+        }
+    }
+}
+
+impl From<HnFetchError> for ConnectorError {
+    fn from(error: HnFetchError) -> Self {
+        ConnectorError::Other(error.text())
+    }
+}
+
 #[derive(Clone)]
 pub struct HackerNewsConnector {
     client: HttpClient,
@@ -1004,75 +1090,51 @@ impl HackerNewsConnector {
     async fn fetch_typed<T: for<'de> Deserialize<'de>>(
         &self,
         url: &str,
-    ) -> Result<T, ConnectorError> {
+    ) -> Result<T, HnFetchError> {
         let res = self
             .client
             .get(url)
             .send()
             .await
-            .map_err(|e| ConnectorError::Other(format!("Request error: {}", e)))?;
+            .map_err(HnFetchError::transport)?;
 
         let status = res.status();
         if !status.is_success() {
+            let retry_after_s = res
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
             let body = res.text().await.unwrap_or_default();
-            return Err(ConnectorError::Other(format!(
-                "HTTP error {}: {}",
-                status, body
-            )));
+            return Err(HnFetchError::Status {
+                status: status.as_u16(),
+                retry_after_s,
+                body,
+            });
         }
 
         let text = res
             .text()
             .await
-            .map_err(|e| ConnectorError::Other(format!("Response error: {}", e)))?;
+            .map_err(|e| HnFetchError::Body(e.to_string()))?;
 
         serde_json::from_str(&text).map_err(|e| {
-            ConnectorError::Other(format!(
-                "JSON parse error: {} (url: {}, response: {}...)",
+            HnFetchError::Parse(format!(
+                "{} (url: {}, response: {}...)",
                 e,
                 url,
-                &text[..100.min(text.len())]
+                text.chars().take(100).collect::<String>()
             ))
         })
     }
 
     // Helper: fetch Algolia search response from URL
-    async fn fetch_algolia_search(
-        &self,
-        url: &str,
-    ) -> Result<AlgoliaSearchResponse, ConnectorError> {
-        let res = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| ConnectorError::Other(format!("Request error: {}", e)))?;
-
-        let status = res.status();
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(ConnectorError::Other(format!(
-                "HTTP error {}: {}",
-                status, body
-            )));
-        }
-
-        let text = res
-            .text()
-            .await
-            .map_err(|e| ConnectorError::Other(format!("Response error: {}", e)))?;
-
-        serde_json::from_str(&text).map_err(|e| {
-            ConnectorError::Other(format!(
-                "JSON parse error: {} (response: {}...)",
-                e,
-                &text[..100.min(text.len())]
-            ))
-        })
+    async fn fetch_algolia_search(&self, url: &str) -> Result<AlgoliaSearchResponse, HnFetchError> {
+        self.fetch_typed(url).await
     }
 
     // Helper: fetch a Hacker News item by ID using Algolia API
-    async fn get_item(&self, item_id: i64) -> Result<HackerNewsItem, ConnectorError> {
+    async fn get_item(&self, item_id: i64) -> Result<HackerNewsItem, HnFetchError> {
         let url = format!("https://hn.algolia.com/api/v1/items/{}", item_id);
         self.fetch_typed::<HackerNewsItem>(&url).await
     }
@@ -1097,21 +1159,21 @@ impl HackerNewsConnector {
     }
 
     // Helper: fetch top stories
-    async fn get_top_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_top_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hacker-news.firebaseio.com/v0/topstories.json";
         let ids: Vec<i64> = self.fetch_typed(url).await?;
         Ok(ids.into_iter().map(Self::story_stub).collect())
     }
 
     // Helper: fetch new stories
-    async fn get_new_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_new_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hn.algolia.com/api/v1/search_by_date?tags=story";
         let response = self.fetch_algolia_search(url).await?;
         Ok(self.hits_to_items(response.hits.unwrap_or_default()))
     }
 
     // Helper: fetch best stories (front page sorted by points)
-    async fn get_best_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_best_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50";
         let response = self.fetch_algolia_search(url).await?;
         let mut items = self.hits_to_items(response.hits.unwrap_or_default());
@@ -1121,21 +1183,21 @@ impl HackerNewsConnector {
     }
 
     // Helper: fetch ask stories
-    async fn get_ask_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_ask_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hn.algolia.com/api/v1/search_by_date?tags=ask_hn";
         let response = self.fetch_algolia_search(url).await?;
         Ok(self.hits_to_items(response.hits.unwrap_or_default()))
     }
 
     // Helper: fetch show stories
-    async fn get_show_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_show_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hn.algolia.com/api/v1/search_by_date?tags=show_hn";
         let response = self.fetch_algolia_search(url).await?;
         Ok(self.hits_to_items(response.hits.unwrap_or_default()))
     }
 
     // Helper: fetch job stories
-    async fn get_job_stories_list(&self) -> Result<Vec<HackerNewsItem>, ConnectorError> {
+    async fn get_job_stories_list(&self) -> Result<Vec<HackerNewsItem>, HnFetchError> {
         let url = "https://hn.algolia.com/api/v1/search_by_date?tags=job";
         let response = self.fetch_algolia_search(url).await?;
         Ok(self.hits_to_items(response.hits.unwrap_or_default()))
@@ -1227,6 +1289,27 @@ impl Connector for HackerNewsConnector {
         _request: Option<PaginatedRequestParam>,
     ) -> Result<ListToolsResult, ConnectorError> {
         let tools = vec![
+            Tool {
+                name: Cow::Borrowed("describe"),
+                title: Some("Describe For Ingestion".into()),
+                description: Some(Cow::Borrowed(
+                    "What this connector gives an index: the thread kind, its identity (the story id; a new reply never changes it), its feed listing, the list tool (list_threads) and the get tool (get_thread), both taking output_format item_v2. A listing entry's comment count (marker and counts.comments) is a change hint only: a changed count means re-read, an equal count never proves the text is unchanged. Takes no arguments. Returns rzn.describe/v2.",
+                )),
+                input_schema: Arc::new(
+                    json!({"type": "object", "properties": {}, "_meta": {"category": "describe", "supports_output_format": false}})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                output_schema: Some(Arc::new(
+                    crate::item::description_schema()
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                )),
+                annotations: Some(ToolAnnotations::new().read_only(true).open_world(false)),
+                icons: None,
+            },
             Tool {
                 name: Cow::Borrowed("get_thread"),
                 title: None,
@@ -1462,6 +1545,7 @@ impl Connector for HackerNewsConnector {
         let name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
         match name {
+            "describe" => structured_result(&item_v2::description()),
             "search" => {
                 let output_format = parse_output_format(&args)?;
                 let response_format = parse_hn_response_format(&args, "compact");
@@ -1521,22 +1605,20 @@ impl Connector for HackerNewsConnector {
                 }
 
                 tracing::debug!(url = %url, "Executing Hacker News search");
-                let result: AlgoliaSearchResponse = self.fetch_algolia_search(&url).await?;
+                let result: AlgoliaSearchResponse = match self.fetch_algolia_search(&url).await {
+                    Ok(result) => result,
+                    Err(e) if output_format == OutputFormat::ItemV2 => {
+                        return structured_result(&item_v2::failed_page(Vec::new(), &e));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if output_format == OutputFormat::ItemV2 {
                     let hits = result.hits.clone().unwrap_or_default();
                     let items: Vec<_> = hits.iter().filter_map(item_v2::hit_entry).collect();
 
-                    let has_more = result
-                        .nb_pages
-                        .zip(result.page)
-                        .map(|(pages, page)| page + 1 < pages)
-                        .unwrap_or(false);
-                    let next_cursor = if has_more {
-                        ingest::encode_cursor(&HnPageCursor { page: page + 1 }).ok()
-                    } else {
-                        None
-                    };
-                    let page_out = ItemsPage::new(items, next_cursor, Listing::Feed);
+                    let page_out = item_v2::search_page(items, hits_per_page, &result, |next| {
+                        ingest::encode_cursor(&HnPageCursor { page: next }).ok()
+                    });
                     return structured_result(&page_out);
                 }
 
@@ -1620,22 +1702,20 @@ impl Connector for HackerNewsConnector {
                     ));
                 }
 
-                let result: AlgoliaSearchResponse = self.fetch_algolia_search(&url).await?;
+                let result: AlgoliaSearchResponse = match self.fetch_algolia_search(&url).await {
+                    Ok(result) => result,
+                    Err(e) if output_format == OutputFormat::ItemV2 => {
+                        return structured_result(&item_v2::failed_page(Vec::new(), &e));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if output_format == OutputFormat::ItemV2 {
                     let hits = result.hits.clone().unwrap_or_default();
                     let items: Vec<_> = hits.iter().filter_map(item_v2::hit_entry).collect();
 
-                    let has_more = result
-                        .nb_pages
-                        .zip(result.page)
-                        .map(|(pages, page)| page + 1 < pages)
-                        .unwrap_or(false);
-                    let next_cursor = if has_more {
-                        ingest::encode_cursor(&HnPageCursor { page: page + 1 }).ok()
-                    } else {
-                        None
-                    };
-                    let page_out = ItemsPage::new(items, next_cursor, Listing::Feed);
+                    let page_out = item_v2::search_page(items, hits_per_page, &result, |next| {
+                        ingest::encode_cursor(&HnPageCursor { page: next }).ok()
+                    });
                     return structured_result(&page_out);
                 }
 
@@ -1709,19 +1789,26 @@ impl Connector for HackerNewsConnector {
                 };
 
                 // Get story IDs based on type
-                let story_ids = match story_type {
-                    "top" => self.get_top_stories_list().await?,
-                    "new" => self.get_new_stories_list().await?,
-                    "best" => self.get_best_stories_list().await?,
-                    "ask" => self.get_ask_stories_list().await?,
-                    "show" => self.get_show_stories_list().await?,
-                    "job" => self.get_job_stories_list().await?,
+                let listed = match story_type {
+                    "top" => self.get_top_stories_list().await,
+                    "new" => self.get_new_stories_list().await,
+                    "best" => self.get_best_stories_list().await,
+                    "ask" => self.get_ask_stories_list().await,
+                    "show" => self.get_show_stories_list().await,
+                    "job" => self.get_job_stories_list().await,
                     _ => {
                         return Err(ConnectorError::InvalidParams(format!(
                             "Invalid story_type '{}'. Valid types: top, new, best, ask, show, job",
                             story_type
                         )));
                     }
+                };
+                let story_ids = match listed {
+                    Ok(ids) => ids,
+                    Err(e) if output_format == OutputFormat::ItemV2 => {
+                        return structured_result(&item_v2::failed_page(Vec::new(), &e));
+                    }
+                    Err(e) => return Err(e.into()),
                 };
 
                 // Fetch details for each story up to the limit
@@ -1741,12 +1828,23 @@ impl Connector for HackerNewsConnector {
                     let mut items = Vec::new();
                     for item in story_ids.iter().skip(start_index).take(limit) {
                         if let Some(id) = item.id {
-                            let story = self.get_item(id).await?;
-                            items.push(item_v2::story_entry(id, &story));
+                            match self.get_item(id).await {
+                                Ok(story) => items.push(item_v2::story_entry(id, &story)),
+                                Err(e) => {
+                                    return structured_result(&item_v2::failed_page(items, &e));
+                                }
+                            }
                         }
                     }
 
-                    let page = ItemsPage::new(items, next_cursor, Listing::Feed);
+                    // Only `top` is the whole list Hacker News holds (its 500 ids). The other
+                    // feeds come from a search call that returns one capped window, so the end
+                    // of that window is a cut, not the end of the listing.
+                    let page = match next_cursor {
+                        Some(cursor) => ItemsPage::new(items, Some(cursor), Listing::Feed),
+                        None if story_type == "top" => ItemsPage::new(items, None, Listing::Feed),
+                        None => ItemsPage::stopped(items, Listing::Feed, StopReason::Limit),
+                    };
                     return structured_result(&page);
                 }
 
@@ -1799,11 +1897,23 @@ impl Connector for HackerNewsConnector {
 
                 // Use the Algolia items endpoint directly
                 let url = format!("https://hn.algolia.com/api/v1/items/{}", id);
-                let result = self.fetch_typed::<HackerNewsItem>(&url).await?;
+                let fetched = self.fetch_typed::<HackerNewsItem>(&url).await;
 
                 if output_format == OutputFormat::ItemV2 {
-                    return structured_result(&item_v2::thread_item(id, &result));
+                    return match fetched {
+                        Ok(story) => structured_result(&item_v2::thread_item(id, &story)),
+                        Err(e) if e.status() == Some(404) => {
+                            let official = self
+                                .fetch_typed::<Option<Value>>(&format!(
+                                    "https://hacker-news.firebaseio.com/v0/item/{id}.json"
+                                ))
+                                .await;
+                            structured_result(&item_v2::absent_thread(id, &e, official))
+                        }
+                        Err(e) => structured_result(&item_v2::failed_thread(id, &e)),
+                    };
                 }
+                let result = fetched?;
 
                 if response_format == "compact" {
                     let payload = compact_thread_payload(&result, max_comments);
@@ -2011,5 +2121,268 @@ mod tests {
                 "{tool_name} id schema should accept strings"
             );
         }
+    }
+
+    // ---- TAC-T-0003 -------------------------------------------------------------------------
+
+    fn with_reply(mut thread: HackerNewsItem) -> HackerNewsItem {
+        let mut reply = thread.children.as_ref().unwrap()[0].clone();
+        reply.id = Some(104);
+        reply.text = Some("<p>A late reply</p>".to_string());
+        thread.children.as_mut().unwrap().push(reply);
+        thread
+    }
+
+    fn structured(result: CallToolResult) -> Value {
+        result.structured_content.expect("structured content")
+    }
+
+    /// A1: describe names a list and a get tool that exist, accept item_v2 and resolve a key
+    /// that describe's own identity rule produced.
+    #[tokio::test]
+    async fn describe_binds_list_and_get_to_callable_tools() {
+        let connector = HackerNewsConnector::new().unwrap();
+        let tools = connector.list_tools(None).await.unwrap().tools;
+        let by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("describe names {name}, which is not a tool"))
+        };
+
+        let described = structured(
+            connector
+                .call_tool(CallToolRequestParam {
+                    name: "describe".into(),
+                    arguments: None,
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(described["type"], "rzn.describe/v2");
+        let kind = &described["kinds"][0];
+        assert_eq!(kind["kind"], "thread");
+        assert_eq!(kind["get_tool"], "get_thread");
+        assert_eq!(kind["listing"], "feed");
+        assert_eq!(kind["identity"], "hackernews:item:<story id>");
+        let change_types = kind["change_types"].as_array().unwrap();
+        assert!(change_types.iter().any(|c| c == "edited"));
+
+        for named in ["list_tool", "get_tool"] {
+            let tool = by_name(kind[named].as_str().unwrap());
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            let formats = &schema["properties"]["output_format"]["enum"];
+            assert!(
+                formats.as_array().unwrap().iter().any(|f| f == "item_v2"),
+                "{named} does not take item_v2"
+            );
+        }
+        let get_schema = serde_json::Value::Object((*by_name("get_thread").input_schema).clone());
+        assert!(get_schema["properties"]["item_ref"].is_object());
+        let list_schema =
+            serde_json::Value::Object((*by_name("list_threads").input_schema).clone());
+        assert!(list_schema["properties"]["feed"].is_object());
+        assert!(list_schema["properties"]["cursor"].is_object());
+
+        // The key a thread carries resolves to the id get_thread reads.
+        let key = item_v2::thread_key(8863);
+        let mut args = serde_json::Map::new();
+        args.insert("item_ref".into(), Value::String(key));
+        assert_eq!(resolve_hn_id(&args).unwrap(), 8863);
+
+        // The handlers behind both names are real: they answer from their own argument checks,
+        // not ToolNotFound.
+        let get = connector
+            .call_tool(CallToolRequestParam {
+                name: "get_thread".into(),
+                arguments: Some(serde_json::Map::new()),
+            })
+            .await;
+        assert!(matches!(get, Err(ConnectorError::InvalidParams(_))));
+        let mut bad_feed = serde_json::Map::new();
+        bad_feed.insert("feed".into(), json!("nonsense"));
+        bad_feed.insert("output_format".into(), json!("item_v2"));
+        let list = connector
+            .call_tool(CallToolRequestParam {
+                name: "list_threads".into(),
+                arguments: Some(bad_feed),
+            })
+            .await;
+        assert!(matches!(list, Err(ConnectorError::InvalidParams(_))));
+    }
+
+    /// A2 and A3: two recordings of one thread, one reply apart, keep the key and change the hint.
+    #[test]
+    fn a_new_reply_changes_the_marker_and_keeps_the_key() {
+        let before = item_v2::thread_item(100, &sample_thread());
+        let after = item_v2::thread_item(100, &with_reply(sample_thread()));
+        assert_eq!(before.key, "hackernews:item:100");
+        assert_eq!(
+            before.key, after.key,
+            "A3: a reply must not change identity"
+        );
+        assert_ne!(
+            before.marker, after.marker,
+            "A2: a reply must change the hint"
+        );
+        assert_eq!(before.marker.as_deref(), Some("comments:3"));
+        assert_eq!(after.marker.as_deref(), Some("comments:4"));
+        assert_eq!(before.counts["comments"].as_i64(), Some(3));
+        assert_eq!(after.counts["comments"].as_i64(), Some(4));
+        before.check().unwrap();
+        after.check().unwrap();
+
+        // The listing entry of the same story gives the same hint as the whole thread.
+        let entry = item_v2::story_entry(100, &with_reply(sample_thread()));
+        assert_eq!(entry.key, after.key);
+        assert_eq!(entry.marker, after.marker);
+    }
+
+    /// The count is a hint: an edited comment leaves it equal, and the body still differs.
+    #[test]
+    fn an_equal_marker_is_not_proof_the_text_is_unchanged() {
+        let before = item_v2::thread_item(100, &sample_thread());
+        let mut edited = sample_thread();
+        edited.children.as_mut().unwrap()[0].text = Some("<p>First, edited</p>".into());
+        let after = item_v2::thread_item(100, &edited);
+        assert_eq!(before.marker, after.marker);
+        assert_ne!(before.blocks, after.blocks);
+        let described = serde_json::to_value(item_v2::description()).unwrap();
+        assert!(described["kinds"][0]["change_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "edited"));
+    }
+
+    #[test]
+    fn an_unknown_date_stays_absent_and_a_stub_has_no_count() {
+        let mut story = sample_thread();
+        story.created_at = None;
+        story.created_at_i = None;
+        let item = item_v2::thread_item(100, &story);
+        assert!(item.published_at.is_none());
+        item.check().unwrap();
+        let stub = item_v2::story_entry(7, &HackerNewsConnector::story_stub(7));
+        assert!(stub.marker.is_none());
+        assert!(stub.counts.get("comments").is_none());
+    }
+
+    fn response(page: i64, pages: i64, hits: i64) -> AlgoliaSearchResponse {
+        let mut r: AlgoliaSearchResponse = serde_json::from_value(json!({})).unwrap();
+        r.page = Some(page);
+        r.nb_pages = Some(pages);
+        r.nb_hits = Some(hits);
+        r
+    }
+
+    #[test]
+    fn search_pages_follow_the_page_rules() {
+        let cursor = |next: i64| Some(format!("c{next}"));
+        let more = item_v2::search_page(vec![], 20, &response(0, 3, 50), cursor);
+        assert_eq!(more.stop_reason, StopReason::Continue);
+        assert_eq!(more.next_cursor.as_deref(), Some("c1"));
+        more.check().unwrap();
+
+        let last = item_v2::search_page(vec![], 20, &response(2, 3, 50), cursor);
+        assert_eq!(last.stop_reason, StopReason::Exhausted);
+        assert!(last.next_cursor.is_none());
+        last.check().unwrap();
+
+        // Algolia serves 50 pages of 20 at most; more hits than that were cut off.
+        let capped = item_v2::search_page(vec![], 20, &response(49, 50, 4000), cursor);
+        assert_eq!(capped.stop_reason, StopReason::Limit);
+        assert!(capped.next_cursor.is_none());
+        capped.check().unwrap();
+
+        let mut unknown = response(0, 1, 1);
+        unknown.nb_pages = None;
+        let unsure = item_v2::search_page(vec![], 20, &unknown, cursor);
+        assert_eq!(unsure.stop_reason, StopReason::Limit);
+
+        let mut no_cursor = item_v2::search_page(vec![], 20, &response(0, 3, 50), |_| None);
+        assert_eq!(no_cursor.stop_reason, StopReason::Limit);
+        no_cursor.next_cursor = None;
+        no_cursor.check().unwrap();
+    }
+
+    fn status(code: u16, retry: Option<u64>) -> HnFetchError {
+        HnFetchError::Status {
+            status: code,
+            retry_after_s: retry,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn failures_are_classified_and_a_failed_page_is_valid() {
+        let limited = status(429, Some(30)).to_get_error();
+        assert_eq!(limited.class, GetErrorClass::RateLimited);
+        assert_eq!(limited.retry_after_s, Some(30));
+        assert_eq!(status(429, None).to_get_error().retry_after_s, None);
+        assert_eq!(
+            status(503, None).to_get_error().class,
+            GetErrorClass::Transient
+        );
+        assert_eq!(
+            HnFetchError::Transport("timed out".into())
+                .to_get_error()
+                .class,
+            GetErrorClass::Transient
+        );
+        assert_eq!(
+            status(403, None).to_get_error().class,
+            GetErrorClass::Permanent
+        );
+
+        let page = item_v2::failed_page(vec![], &status(429, Some(7)));
+        assert_eq!(page.stop_reason, StopReason::Error);
+        assert!(page.next_cursor.is_none());
+        assert_eq!(page.error.as_ref().unwrap().retry_after_s, Some(7));
+        page.check().unwrap();
+    }
+
+    #[test]
+    fn a_dead_story_is_gone_and_a_hiccup_is_not() {
+        let key = "hackernews:item:9".to_string();
+        let index_404 = status(404, None);
+
+        let deleted =
+            item_v2::absent_thread(9, &index_404, Ok(Some(json!({"id": 9, "deleted": true}))));
+        assert_eq!(deleted.gone, vec![key.clone()]);
+        let dead = item_v2::absent_thread(9, &index_404, Ok(Some(json!({"id": 9, "dead": true}))));
+        assert_eq!(dead.gone, vec![key.clone()]);
+
+        // The index lags a story that is alive: transient, never gone.
+        let lag =
+            item_v2::absent_thread(9, &index_404, Ok(Some(json!({"id": 9, "type": "story"}))));
+        assert!(lag.gone.is_empty());
+        assert_eq!(lag.failed[&key].class, GetErrorClass::Transient);
+
+        // No record at all: permanent not_found, still not "gone".
+        let never = item_v2::absent_thread(9, &index_404, Ok(None));
+        assert!(never.gone.is_empty());
+        assert_eq!(never.failed[&key].class, GetErrorClass::Permanent);
+        assert_eq!(never.failed[&key].code.as_deref(), Some("not_found"));
+
+        // The confirming read failed: the 404 stays ambiguous.
+        let unconfirmed = item_v2::absent_thread(9, &index_404, Err(status(503, None)));
+        assert!(unconfirmed.gone.is_empty());
+        assert_eq!(unconfirmed.failed[&key].class, GetErrorClass::Transient);
+        let throttled = item_v2::absent_thread(9, &index_404, Err(status(429, Some(12))));
+        assert_eq!(throttled.failed[&key].class, GetErrorClass::RateLimited);
+        assert_eq!(throttled.failed[&key].retry_after_s, Some(12));
+        let refused = item_v2::absent_thread(9, &index_404, Err(status(403, None)));
+        assert_eq!(refused.failed[&key].class, GetErrorClass::Transient);
+
+        // A plain transient failure on the index is a failed key, not a gone one.
+        let hiccup = item_v2::failed_thread(9, &status(502, None));
+        assert!(hiccup.gone.is_empty());
+        assert_eq!(hiccup.failed[&key].class, GetErrorClass::Transient);
+
+        // The answers read back through the shared get parser.
+        let value = serde_json::to_value(&deleted).unwrap();
+        let batch = crate::item::get_answer_from_value(value).unwrap();
+        assert_eq!(batch.gone, vec![key]);
     }
 }
