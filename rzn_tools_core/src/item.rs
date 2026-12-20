@@ -15,8 +15,13 @@ use std::collections::{BTreeMap, HashSet};
 mod kit;
 pub use kit::{
     Acl, AclScope, AuthHint, AuthKind, DeltaHint, PageMode, Principal, PrincipalKind, RateHint,
-    Shape, LIST_RESET,
+    Shape, Walk, WalkEnd, WalkStep, LIST_RESET,
 };
+
+/// Field names for a publication time the source gave only as a label ("2 weeks ago"). The
+/// label and the time it was read are kept; `published_at` stays absent.
+pub const PUBLISHED_LABEL_FIELD: &str = "published_label";
+pub const PUBLISHED_LABEL_OBSERVED_AT_FIELD: &str = "published_label_observed_at";
 
 pub const ITEM_V2_TYPE: &str = "rzn.item/v2";
 pub const ITEMS_V2_TYPE: &str = "rzn.items/v2";
@@ -273,7 +278,8 @@ pub struct Item {
     /// Required on a full item; a listing entry may leave it for `get` to fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<Party>,
-    /// RFC 3339. Required on a full item.
+    /// RFC 3339, only when the source gives an exact time. Unknown stays absent; a relative
+    /// label goes in `fields.published_label` with `fields.published_label_observed_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
     /// The place the item came out in: the channel, subreddit, journal or website. Required on a
@@ -365,6 +371,26 @@ impl Item {
         self
     }
 
+    /// Keeps a relative publication label ("2 weeks ago") and the time it was read, without
+    /// inventing `published_at`. An empty label or an `observed_at` that is not a date is dropped.
+    pub fn with_published_label(mut self, label: &str, observed_at: &str) -> Self {
+        let label = label.trim();
+        if label.is_empty() {
+            return self;
+        }
+        self.fields.insert(
+            PUBLISHED_LABEL_FIELD.into(),
+            JsonValue::String(label.to_string()),
+        );
+        if let Some(observed) = rfc3339(observed_at) {
+            self.fields.insert(
+                PUBLISHED_LABEL_OBSERVED_AT_FIELD.into(),
+                JsonValue::String(observed),
+            );
+        }
+        self
+    }
+
     pub fn with_published_in(mut self, published_in: Party) -> Self {
         if !published_in.name.trim().is_empty() {
             self.published_in = Some(published_in);
@@ -408,9 +434,6 @@ impl Item {
         match &self.published_in {
             Some(place) if !place.name.trim().is_empty() => {}
             _ => return Err("published_in is missing".into()),
-        }
-        if self.published_at.is_none() {
-            return Err("published_at is missing".into());
         }
         match (self.blocks.is_empty(), self.document.is_some()) {
             (false, true) => return Err("an item has blocks or a document, not both".into()),
@@ -493,9 +516,15 @@ pub struct ItemsPage {
     #[schemars(extend("const" = "rzn.items/v2"))]
     pub type_field: String,
     pub items: Vec<Item>,
+    /// Present exactly when `stop_reason` is `continue`.
     #[serde(default)]
     pub next_cursor: Option<String>,
     pub listing: Listing,
+    /// Why this page is the last one of the call, or `continue`. Every page says it.
+    pub stop_reason: StopReason,
+    /// The failure, present exactly when `stop_reason` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<GetError>,
     /// `delta` when the call took `since`: the items changed since then, nothing more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PageMode>,
@@ -508,16 +537,129 @@ pub struct ItemsPage {
 }
 
 impl ItemsPage {
+    /// A page of a listing that is going well: `continue` with a cursor, `exhausted` without.
+    /// A listing that stopped for any other reason uses [`ItemsPage::stopped`] or
+    /// [`ItemsPage::failed`].
     pub fn new(items: Vec<Item>, next_cursor: Option<String>, listing: Listing) -> Self {
+        let next_cursor = next_cursor.filter(|cursor| !cursor.trim().is_empty());
+        let stop_reason = if next_cursor.is_some() {
+            StopReason::Continue
+        } else {
+            StopReason::Exhausted
+        };
         Self {
             type_field: items_type(),
             items,
             next_cursor,
             listing,
+            stop_reason,
+            error: None,
             mode: None,
             removed: Vec::new(),
             state: None,
         }
+    }
+
+    /// The last page of a listing that stopped early: `limit`, `budget`, `auth` or `challenge`.
+    /// `continue`, `exhausted` and `error` have their own constructors and become `limit` here.
+    pub fn stopped(items: Vec<Item>, listing: Listing, reason: StopReason) -> Self {
+        let mut page = Self::new(items, None, listing);
+        page.stop_reason = match reason {
+            StopReason::Continue | StopReason::Exhausted | StopReason::Error => StopReason::Limit,
+            partial => partial,
+        };
+        page
+    }
+
+    /// The last page of a listing that failed, with what was read before the failure.
+    pub fn failed(items: Vec<Item>, listing: Listing, error: GetError) -> Self {
+        let mut page = Self::new(items, None, listing);
+        page.stop_reason = StopReason::Error;
+        page.error = Some(error);
+        page
+    }
+
+    /// The page rules: a cursor exactly on `continue`, an error exactly on `error`, a delta
+    /// state only at the end, removed keys only in delta mode.
+    pub fn check(&self) -> Result<(), String> {
+        if self.type_field != ITEMS_V2_TYPE {
+            return Err(format!(
+                "type is {}, expected {ITEMS_V2_TYPE}",
+                self.type_field
+            ));
+        }
+        let cursor = self
+            .next_cursor
+            .as_deref()
+            .is_some_and(|cursor| !cursor.trim().is_empty());
+        match (self.stop_reason, cursor, self.next_cursor.is_some()) {
+            (StopReason::Continue, false, _) => {
+                return Err("stop_reason is continue but next_cursor is missing or empty".into())
+            }
+            (reason, _, true) if reason != StopReason::Continue => {
+                return Err(format!(
+                    "stop_reason is {} but the page carries a next_cursor",
+                    reason.as_str()
+                ))
+            }
+            _ => {}
+        }
+        match (self.stop_reason == StopReason::Error, &self.error) {
+            (true, None) => return Err("stop_reason is error but the page names no error".into()),
+            (false, Some(_)) => {
+                return Err(format!(
+                    "the page names an error but stop_reason is {}",
+                    self.stop_reason.as_str()
+                ))
+            }
+            _ => {}
+        }
+        if self.state.is_some() && self.stop_reason != StopReason::Exhausted {
+            return Err("only an exhausted page carries a delta state".into());
+        }
+        if !self.removed.is_empty() && self.mode != Some(PageMode::Delta) {
+            return Err("removed keys ride a delta page only".into());
+        }
+        Ok(())
+    }
+
+    /// True when this page ends the declared listing. Anything else is partial coverage.
+    pub fn proves_end(&self) -> bool {
+        self.stop_reason == StopReason::Exhausted
+    }
+}
+
+/// Why a list call's page is its last, or `continue`. Only `exhausted` says the declared
+/// listing ended (and an exhausted `feed` still says nothing about removal). `limit` (a cap
+/// on the total, or a local bound), `budget`, `auth`, `challenge` and `error` are partial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Continue,
+    Exhausted,
+    Limit,
+    Budget,
+    Auth,
+    Challenge,
+    Error,
+}
+
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::Continue => "continue",
+            StopReason::Exhausted => "exhausted",
+            StopReason::Limit => "limit",
+            StopReason::Budget => "budget",
+            StopReason::Auth => "auth",
+            StopReason::Challenge => "challenge",
+            StopReason::Error => "error",
+        }
+    }
+
+    /// The listing stopped before its end.
+    pub fn is_partial(self) -> bool {
+        !matches!(self, StopReason::Continue | StopReason::Exhausted)
     }
 }
 
@@ -670,11 +812,12 @@ pub fn shared_item_fields() -> Vec<FieldDescription> {
     ]
 }
 
-/// The schema of a full item: a listing entry's schema with author, date and place required.
+/// The schema of a full item: a listing entry's schema with author and place required. The date
+/// is optional: unknown stays absent.
 pub fn item_schema() -> JsonValue {
     let mut schema = serde_json::to_value(schemars::schema_for!(Item)).unwrap_or(JsonValue::Null);
     if let Some(required) = schema.get_mut("required").and_then(JsonValue::as_array_mut) {
-        for name in ["author", "published_at", "published_in"] {
+        for name in ["author", "published_in"] {
             if !required.iter().any(|value| value == name) {
                 required.push(JsonValue::String(name.to_string()));
             }
@@ -818,7 +961,7 @@ pub enum GetErrorClass {
     Permanent,
 }
 
-/// A failed get of one key.
+/// A failed get of one key, or a failed list page (`ItemsPage::error`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GetError {
     pub class: GetErrorClass,
@@ -919,12 +1062,7 @@ pub fn item_from_value(value: JsonValue) -> Result<Item, String> {
 /// Read `structuredContent` as a page, checking each listing entry.
 pub fn items_page_from_value(value: JsonValue) -> Result<ItemsPage, String> {
     let page: ItemsPage = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    if page.type_field != ITEMS_V2_TYPE {
-        return Err(format!(
-            "type is {}, expected {ITEMS_V2_TYPE}",
-            page.type_field
-        ));
-    }
+    page.check()?;
     for item in &page.items {
         item.check_listed()
             .map_err(|e| format!("{}: {e}", item.key))?;
@@ -1158,7 +1296,7 @@ mod tests {
     #[test]
     fn kit_fields_are_optional_and_an_acl_never_rides_a_public_item() {
         let page: ItemsPage = serde_json::from_value(json!({
-            "items": [], "next_cursor": null, "listing": "feed",
+            "items": [], "next_cursor": null, "listing": "feed", "stop_reason": "exhausted",
             "mode": "delta", "removed": ["k:1"], "state": "1700000000.000000"
         }))
         .unwrap();
@@ -1182,6 +1320,177 @@ mod tests {
         assert!(item.check().is_err(), "an acl must name principals or why it is unreadable");
         item.acl = Some(Acl::unreadable("refused"));
         item.check().unwrap();
+    }
+
+    fn entry(key: &str) -> Item {
+        Item::new(key, "video", format!("https://example.test/{key}"))
+    }
+
+    // TAC-T-0001 A1.
+    #[test]
+    fn only_continue_carries_a_nonempty_next_cursor() {
+        let more = ItemsPage::new(vec![entry("a")], Some("c2".into()), Listing::Full);
+        assert_eq!(more.stop_reason, StopReason::Continue);
+        let value = serde_json::to_value(&more).unwrap();
+        assert_eq!((&value["stop_reason"], &value["next_cursor"]), (&json!("continue"), &json!("c2")));
+        items_page_from_value(value).unwrap();
+
+        // An empty cursor is no cursor: the page ends the listing instead of looping on "".
+        let last = ItemsPage::new(vec![entry("b")], Some("  ".into()), Listing::Full);
+        assert_eq!((last.stop_reason, &last.next_cursor), (StopReason::Exhausted, &None));
+
+        for reason in ["exhausted", "limit", "budget", "auth", "challenge"] {
+            let ok = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "stop_reason": reason});
+            let page = items_page_from_value(ok).unwrap_or_else(|e| panic!("{reason}: {e}"));
+            assert!(page.next_cursor.is_none());
+            let bad = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full",
+                "stop_reason": reason, "next_cursor": "c2"});
+            assert!(items_page_from_value(bad).unwrap_err().contains("next_cursor"), "{reason}");
+        }
+        for cursor in [json!(null), json!(""), json!("  ")] {
+            let bad = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full",
+                "stop_reason": "continue", "next_cursor": cursor});
+            assert!(items_page_from_value(bad).unwrap_err().contains("continue"));
+        }
+    }
+
+    // TAC-T-0001 A2.
+    #[test]
+    fn missing_or_contradictory_termination_never_reads_as_a_full_walk() {
+        // No stop_reason: not a page at all.
+        let missing = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "next_cursor": null});
+        assert!(items_page_from_value(missing).unwrap_err().contains("stop_reason"));
+        let unknown = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "stop_reason": "done"});
+        assert!(items_page_from_value(unknown).is_err());
+
+        // Contradictions the type can hold are refused by the walk.
+        let mut contradictory = ItemsPage::new(vec![entry("a")], Some("c2".into()), Listing::Full);
+        contradictory.stop_reason = StopReason::Exhausted;
+        let end = match Walk::new(10).accept(&contradictory) {
+            WalkStep::Done(end) => end,
+            step => panic!("{step:?}"),
+        };
+        assert!(!end.complete && end.stop_reason == StopReason::Error);
+
+        // A clean full walk is complete; the same walk as a feed is not.
+        let mut walk = Walk::new(10);
+        let first = ItemsPage::new(vec![entry("a")], Some("c2".into()), Listing::Full);
+        assert_eq!(walk.accept(&first), WalkStep::Next("c2".into()));
+        let last = ItemsPage::new(vec![entry("b")], None, Listing::Full);
+        assert_eq!(
+            walk.accept(&last),
+            WalkStep::Done(WalkEnd { stop_reason: StopReason::Exhausted, complete: true, problem: None })
+        );
+        let feed = ItemsPage::new(vec![entry("b")], None, Listing::Feed);
+        assert!(matches!(Walk::new(10).accept(&feed), WalkStep::Done(end) if !end.complete));
+
+        // Capped: partial, whatever the listing.
+        let capped = ItemsPage::stopped(vec![entry("a")], Listing::Full, StopReason::Limit);
+        assert!(!capped.proves_end());
+        assert!(matches!(Walk::new(10).accept(&capped),
+            WalkStep::Done(end) if !end.complete && end.stop_reason == StopReason::Limit));
+
+        // A cycle of any length (c2 -> c3 -> c2) stops partial.
+        let mut walk = Walk::new(10);
+        let page = |cursor: &str| ItemsPage::new(vec![], Some(cursor.into()), Listing::Full);
+        assert_eq!(walk.accept(&page("c2")), WalkStep::Next("c2".into()));
+        assert_eq!(walk.accept(&page("c3")), WalkStep::Next("c3".into()));
+        assert!(matches!(walk.accept(&page("c2")),
+            WalkStep::Done(end) if !end.complete && end.stop_reason == StopReason::Error));
+
+        // The local bound stops partial with limit.
+        let mut walk = Walk::new(2);
+        assert_eq!(walk.accept(&page("c2")), WalkStep::Next("c2".into()));
+        assert!(matches!(walk.accept(&page("c3")),
+            WalkStep::Done(end) if !end.complete && end.stop_reason == StopReason::Limit));
+
+        // A listing that turns from full to feed mid-walk is refused.
+        let mut walk = Walk::new(10);
+        assert_eq!(walk.accept(&page("c2")), WalkStep::Next("c2".into()));
+        assert!(matches!(walk.accept(&feed), WalkStep::Done(end) if !end.complete));
+
+        // A delta state on a page that did not reach the end is refused.
+        let mut early = ItemsPage::stopped(vec![], Listing::Full, StopReason::Budget);
+        early.state = Some("s1".into());
+        assert!(early.check().is_err());
+    }
+
+    // TAC-T-0001 A3.
+    #[test]
+    fn a_failed_page_keeps_its_class_and_retry_after() {
+        let error = GetError {
+            class: GetErrorClass::RateLimited,
+            retry_after_s: Some(30),
+            code: Some("http_429".into()),
+            message: None,
+        };
+        let page = ItemsPage::failed(vec![entry("a")], Listing::Full, error.clone());
+        let value = serde_json::to_value(&page).unwrap();
+        assert_eq!(value["stop_reason"], "error");
+        assert_eq!(value["error"], json!({"class": "rate_limited", "retry_after_s": 30, "code": "http_429"}));
+        let back = items_page_from_value(value).unwrap();
+        assert_eq!((back.error, back.items.len(), back.next_cursor), (Some(error), 1, None));
+
+        for class in ["transient", "permanent"] {
+            let value = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed",
+                "stop_reason": "error", "error": {"class": class}});
+            let page = items_page_from_value(value).unwrap();
+            assert_eq!(page.error.unwrap().retry_after_s, None, "none supplied, none invented");
+        }
+        let nameless = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed", "stop_reason": "error"});
+        assert!(items_page_from_value(nameless).is_err());
+        let stray = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed",
+            "stop_reason": "exhausted", "error": {"class": "transient"}});
+        assert!(items_page_from_value(stray).is_err());
+    }
+
+    // TAC-T-0001 A4.
+    #[test]
+    fn a_relative_date_keeps_its_label_and_invents_no_published_at() {
+        let mut item = video();
+        item.published_at = None;
+        let item = item.with_published_label("2 weeks ago", "2026-12-20T09:00:00Z");
+        item.check().expect("a full item needs no date");
+        let value = serde_json::to_value(&item).unwrap();
+        assert!(value.get("published_at").is_none());
+        assert_eq!(value["fields"]["published_label"], "2 weeks ago");
+        assert_eq!(value["fields"]["published_label_observed_at"], "2026-12-20T09:00:00+00:00");
+        let back = item_from_value(value).unwrap();
+        assert_eq!(back.published_at, None);
+
+        // Unknown stays absent: no label, no fields, no date.
+        let mut unknown = video();
+        unknown.published_at = None;
+        let unknown = unknown.with_published_label("  ", "2026-12-20T09:00:00Z");
+        assert!(!unknown.fields.contains_key(PUBLISHED_LABEL_FIELD));
+        assert!(serde_json::to_value(&unknown).unwrap().get("published_at").is_none());
+        // A label is never accepted as the date itself.
+        assert!(unknown.with_published_at(Some("2 weeks ago".into())).check().is_err());
+    }
+
+    // TAC-T-0001 A5 (native and MCP; the CLI side is in rzn_tools_cli).
+    #[test]
+    fn native_and_mcp_carry_the_same_page() {
+        let error = GetError {
+            class: GetErrorClass::Transient,
+            retry_after_s: Some(5),
+            code: None,
+            message: Some("timeout".into()),
+        };
+        for page in [
+            ItemsPage::new(vec![entry("a")], Some("c2".into()), Listing::Full),
+            ItemsPage::new(vec![entry("a")], None, Listing::Feed),
+            ItemsPage::stopped(vec![entry("a")], Listing::Full, StopReason::Limit),
+            ItemsPage::failed(vec![], Listing::Feed, error),
+        ] {
+            let native = serde_json::to_value(&page).unwrap();
+            let mcp = crate::utils::structured_result(&page)
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(mcp, native);
+            assert_eq!(items_page_from_value(mcp).unwrap(), page);
+        }
     }
 
     #[test]
@@ -1215,11 +1524,13 @@ mod tests {
             "kind",
             "url",
             "author",
-            "published_at",
             "published_in",
         ] {
             assert!(required.contains(&name), "{name} not required");
         }
+        assert!(!required.contains(&"published_at"), "an unknown date stays absent");
+        let page_required = items_page_schema()["required"].clone();
+        assert!(page_required.as_array().unwrap().contains(&json!("stop_reason")));
         assert!(items_page_schema()["required"].as_array().is_some());
         assert!(description_schema()["required"].as_array().is_some());
     }

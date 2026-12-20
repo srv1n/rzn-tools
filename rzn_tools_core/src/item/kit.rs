@@ -2,8 +2,10 @@
 //! sections 2-4). Every field that uses these is optional, so a connector that says nothing reads
 //! as before.
 
+use super::{ItemsPage, Listing, StopReason};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// A promise about an item's structure; the platform picks the parse step from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +139,91 @@ impl Acl {
             (false, Some(_)) => Err("acl has principals and unreadable, not both".into()),
             (true, None) => Err("acl names no principal and no unreadable reason".into()),
             _ => Ok(()),
+        }
+    }
+}
+
+/// Follows one listing across its pages and says how it ended. It refuses a page that breaks
+/// the page rules, a cursor seen before (any cycle, not only an immediate repeat), a listing
+/// mode that changes mid-walk and more pages than the caller's bound. Each of those ends the
+/// walk partial: only a clean `exhausted` page of a `full` listing gives `complete`.
+#[derive(Debug)]
+pub struct Walk {
+    seen: HashSet<String>,
+    pages: usize,
+    max_pages: usize,
+    listing: Option<Listing>,
+}
+
+/// What to do after a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalkStep {
+    /// Call again with this cursor.
+    Next(String),
+    Done(WalkEnd),
+}
+
+/// How a walk ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkEnd {
+    pub stop_reason: StopReason,
+    /// Every key in scope was named: a `full` listing that reached `exhausted` with no
+    /// problem. Absence from a complete walk is the only absence that means anything.
+    pub complete: bool,
+    /// Why the walk was cut short when the pages themselves were at fault.
+    pub problem: Option<String>,
+}
+
+impl WalkEnd {
+    fn partial(stop_reason: StopReason, problem: impl Into<String>) -> WalkStep {
+        WalkStep::Done(WalkEnd {
+            stop_reason,
+            complete: false,
+            problem: Some(problem.into()),
+        })
+    }
+}
+
+impl Walk {
+    /// `max_pages` is the local bound; reaching it ends the walk with `limit`.
+    pub fn new(max_pages: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            pages: 0,
+            max_pages: max_pages.max(1),
+            listing: None,
+        }
+    }
+
+    pub fn accept(&mut self, page: &ItemsPage) -> WalkStep {
+        self.pages += 1;
+        if let Err(problem) = page.check() {
+            return WalkEnd::partial(StopReason::Error, problem);
+        }
+        match self.listing {
+            Some(listing) if listing != page.listing => {
+                return WalkEnd::partial(StopReason::Error, "the listing mode changed mid-walk")
+            }
+            _ => self.listing = Some(page.listing),
+        }
+        match (&page.next_cursor, page.stop_reason) {
+            (Some(cursor), StopReason::Continue) => {
+                if !self.seen.insert(cursor.clone()) {
+                    return WalkEnd::partial(StopReason::Error, "the listing repeated a cursor");
+                }
+                if self.pages >= self.max_pages {
+                    return WalkEnd::partial(
+                        StopReason::Limit,
+                        format!("stopped after {} pages", self.pages),
+                    );
+                }
+                WalkStep::Next(cursor.clone())
+            }
+            (_, stop_reason) => WalkStep::Done(WalkEnd {
+                stop_reason,
+                complete: stop_reason == StopReason::Exhausted && page.listing == Listing::Full,
+                problem: None,
+            }),
         }
     }
 }

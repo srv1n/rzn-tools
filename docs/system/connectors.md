@@ -23,6 +23,26 @@ rzn-tools call <connector> <tool> --args '<json-object>'
 
 The registry in [`rzn_tools_core/src/lib.rs`](../../rzn_tools_core/src/lib.rs) is the name authority. The connector modules are the behavior authority.
 
+## List pages and dates
+
+Every `rzn.items/v2` page says how it ended (backend `source-acquisition-standard`; types in
+[`item.rs`](../../rzn_tools_core/src/item.rs)):
+
+- `stop_reason` is on every page. `continue` carries a non-empty `next_cursor`, and nothing else
+  does. `exhausted` means the declared listing ended; an exhausted `feed` still says nothing about
+  removal. `limit` (a cap on the total, or a local page bound), `budget`, `auth`, `challenge` and
+  `error` are partial coverage.
+- An `error` page carries `error`: `class` (`transient`, `rate_limited`, `permanent`),
+  `retry_after_s` when the source supplied one, optional `code` and `message`.
+- `items_page_from_value` refuses a page with no `stop_reason` or a contradictory one. `Walk`
+  (`item/kit.rs`) follows a listing and ends it partial on a refused page, a repeated cursor (any
+  cycle length), a listing mode that changes, or its page bound. Only an `exhausted` `full`
+  walk is complete.
+- Page size is not a total cap: a small page continues, a total cap ends with `limit`.
+- `published_at` is set only for an exact time. A relative label stays in
+  `fields.published_label` with `fields.published_label_observed_at`; unknown stays absent.
+- MCP `structuredContent`, CLI JSON output and the library structs carry the same payload.
+
 ## Kit connectors
 
 A source connector is a thin mapping on the connector kit (backend

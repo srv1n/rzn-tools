@@ -118,8 +118,25 @@ fn chapter_at(chapters: &[VideoChapter], start_ms: u64) -> Option<&VideoChapter>
         .find(|chapter| i64::from(chapter.start_time) <= start_s)
 }
 
+/// YouTube's listings date a video with a label ("2 weeks ago"), which is not a time.
+fn is_relative_label(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains(" ago") || lower.trim() == "live"
+}
+
+/// An exact date becomes `published_at`; a relative label is kept as a label with the time it
+/// was read; anything else stays absent.
+fn with_listed_date(item: Item, raw: Option<&str>, observed_at: &str) -> Item {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) if is_relative_label(raw) => item.with_published_label(raw, observed_at),
+        Some(raw) => item.with_published_at(parse_video_date(raw)),
+        None => item,
+    }
+}
+
 /// A playlist or channel listing. It is `full` only when nothing narrowed it.
 pub(super) fn listing_page(input_listing: Listing, out: &ListVideosOutput) -> ItemsPage {
+    let observed_at = chrono::Utc::now().to_rfc3339();
     let items = out
         .entries
         .iter()
@@ -132,8 +149,8 @@ pub(super) fn listing_page(input_listing: Listing, out: &ListVideosOutput) -> It
             let mut item = Item::new(video_key(&video.id), "video", video.url.clone())
                 .public()
                 .with_title(video.title.clone())
-                .with_published_at(video.published_at.as_deref().and_then(parse_video_date))
                 .with_fields(json!({ "playlist_title": video.playlist_title }));
+            item = with_listed_date(item, video.published_at.as_deref(), &observed_at);
             if let Some(name) = channel {
                 let party = channel_party(name, video.channel_id.as_deref());
                 item = item.with_author(party.clone()).with_published_in(party);
@@ -156,6 +173,7 @@ pub(super) fn listing_kind(input: &ListVideosInput, source: ListSource) -> Listi
 
 /// Search results as a feed. Only videos are items; playlists and channels are scopes.
 pub(super) fn search_page(results: &[SearchResultItem]) -> ItemsPage {
+    let observed_at = chrono::Utc::now().to_rfc3339();
     let items = results
         .iter()
         .filter_map(|result| match result {
@@ -163,9 +181,9 @@ pub(super) fn search_page(results: &[SearchResultItem]) -> ItemsPage {
                 let mut item = Item::new(video_key(&video.id), "video", video.url.clone())
                     .public()
                     .with_title(video.title.clone())
-                    .with_published_at(video.uploaded_at.as_deref().and_then(parse_video_date))
                     .with_fields(json!({ "duration_s": video.duration_seconds }))
                     .with_counts(json!({ "views": video.views }));
+                item = with_listed_date(item, video.uploaded_at.as_deref(), &observed_at);
                 if !video.channel_name.is_empty() {
                     let party = channel_party(&video.channel_name, None);
                     item = item.with_author(party.clone()).with_published_in(party);
@@ -291,17 +309,26 @@ mod tests {
             assert!(block["at"]["time"].is_object());
         }
         let required = item_schema()["required"].clone();
-        for name in [
-            "key",
-            "kind",
-            "url",
-            "author",
-            "published_at",
-            "published_in",
-        ] {
+        for name in ["key", "kind", "url", "author", "published_in"] {
             assert!(value.get(name).is_some(), "{name} missing");
             assert!(required.as_array().unwrap().iter().any(|v| v == name));
         }
+    }
+
+    // TAC-T-0001 A4, at the producer.
+    #[test]
+    fn a_listed_relative_date_stays_a_label() {
+        let base = || Item::new("youtube:video:v", "video", "https://www.youtube.com/watch?v=v");
+        let observed = "2026-12-20T09:00:00+00:00";
+        let relative = with_listed_date(base(), Some("Streamed 2 weeks ago"), observed);
+        assert_eq!(relative.published_at, None);
+        assert_eq!(relative.fields["published_label"], "Streamed 2 weeks ago");
+        assert_eq!(relative.fields["published_label_observed_at"], observed);
+        let exact = with_listed_date(base(), Some("2026-01-02"), observed);
+        assert_eq!(exact.published_at.as_deref(), Some("2026-01-02T00:00:00+00:00"));
+        assert!(exact.fields.is_empty());
+        let unknown = with_listed_date(base(), None, observed);
+        assert!(unknown.published_at.is_none() && unknown.fields.is_empty());
     }
 
     #[test]
