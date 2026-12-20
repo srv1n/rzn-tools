@@ -149,7 +149,8 @@ pub fn replay_connector(
         ),
         #[cfg(feature = "discord")]
         "discord" => Some(
-            discord::DiscordConnector::replay(http).map(|c| Box::new(c) as Box<dyn crate::Connector>),
+            discord::DiscordConnector::replay(http)
+                .map(|c| Box::new(c) as Box<dyn crate::Connector>),
         ),
         // new-connector: replay
         _ => None,

@@ -1315,9 +1315,17 @@ mod tests {
         item.check().unwrap();
         let value = serde_json::to_value(&item).unwrap();
         assert_eq!(value["acl"]["principals"][0]["kind"], "group");
-        assert!(item.clone().public().check().unwrap_err().contains("not public"));
+        assert!(item
+            .clone()
+            .public()
+            .check()
+            .unwrap_err()
+            .contains("not public"));
         item.acl = Some(Acl::default());
-        assert!(item.check().is_err(), "an acl must name principals or why it is unreadable");
+        assert!(
+            item.check().is_err(),
+            "an acl must name principals or why it is unreadable"
+        );
         item.acl = Some(Acl::unreadable("refused"));
         item.check().unwrap();
     }
@@ -1332,12 +1340,18 @@ mod tests {
         let more = ItemsPage::new(vec![entry("a")], Some("c2".into()), Listing::Full);
         assert_eq!(more.stop_reason, StopReason::Continue);
         let value = serde_json::to_value(&more).unwrap();
-        assert_eq!((&value["stop_reason"], &value["next_cursor"]), (&json!("continue"), &json!("c2")));
+        assert_eq!(
+            (&value["stop_reason"], &value["next_cursor"]),
+            (&json!("continue"), &json!("c2"))
+        );
         items_page_from_value(value).unwrap();
 
         // An empty cursor is no cursor: the page ends the listing instead of looping on "".
         let last = ItemsPage::new(vec![entry("b")], Some("  ".into()), Listing::Full);
-        assert_eq!((last.stop_reason, &last.next_cursor), (StopReason::Exhausted, &None));
+        assert_eq!(
+            (last.stop_reason, &last.next_cursor),
+            (StopReason::Exhausted, &None)
+        );
 
         for reason in ["exhausted", "limit", "budget", "auth", "challenge"] {
             let ok = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "stop_reason": reason});
@@ -1345,7 +1359,12 @@ mod tests {
             assert!(page.next_cursor.is_none());
             let bad = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full",
                 "stop_reason": reason, "next_cursor": "c2"});
-            assert!(items_page_from_value(bad).unwrap_err().contains("next_cursor"), "{reason}");
+            assert!(
+                items_page_from_value(bad)
+                    .unwrap_err()
+                    .contains("next_cursor"),
+                "{reason}"
+            );
         }
         for cursor in [json!(null), json!(""), json!("  ")] {
             let bad = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full",
@@ -1358,9 +1377,13 @@ mod tests {
     #[test]
     fn missing_or_contradictory_termination_never_reads_as_a_full_walk() {
         // No stop_reason: not a page at all.
-        let missing = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "next_cursor": null});
-        assert!(items_page_from_value(missing).unwrap_err().contains("stop_reason"));
-        let unknown = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "stop_reason": "done"});
+        let missing =
+            json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "next_cursor": null});
+        assert!(items_page_from_value(missing)
+            .unwrap_err()
+            .contains("stop_reason"));
+        let unknown =
+            json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "full", "stop_reason": "done"});
         assert!(items_page_from_value(unknown).is_err());
 
         // Contradictions the type can hold are refused by the walk.
@@ -1379,7 +1402,11 @@ mod tests {
         let last = ItemsPage::new(vec![entry("b")], None, Listing::Full);
         assert_eq!(
             walk.accept(&last),
-            WalkStep::Done(WalkEnd { stop_reason: StopReason::Exhausted, complete: true, problem: None })
+            WalkStep::Done(WalkEnd {
+                stop_reason: StopReason::Exhausted,
+                complete: true,
+                problem: None
+            })
         );
         let feed = ItemsPage::new(vec![entry("b")], None, Listing::Feed);
         assert!(matches!(Walk::new(10).accept(&feed), WalkStep::Done(end) if !end.complete));
@@ -1427,17 +1454,28 @@ mod tests {
         let page = ItemsPage::failed(vec![entry("a")], Listing::Full, error.clone());
         let value = serde_json::to_value(&page).unwrap();
         assert_eq!(value["stop_reason"], "error");
-        assert_eq!(value["error"], json!({"class": "rate_limited", "retry_after_s": 30, "code": "http_429"}));
+        assert_eq!(
+            value["error"],
+            json!({"class": "rate_limited", "retry_after_s": 30, "code": "http_429"})
+        );
         let back = items_page_from_value(value).unwrap();
-        assert_eq!((back.error, back.items.len(), back.next_cursor), (Some(error), 1, None));
+        assert_eq!(
+            (back.error, back.items.len(), back.next_cursor),
+            (Some(error), 1, None)
+        );
 
         for class in ["transient", "permanent"] {
             let value = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed",
                 "stop_reason": "error", "error": {"class": class}});
             let page = items_page_from_value(value).unwrap();
-            assert_eq!(page.error.unwrap().retry_after_s, None, "none supplied, none invented");
+            assert_eq!(
+                page.error.unwrap().retry_after_s,
+                None,
+                "none supplied, none invented"
+            );
         }
-        let nameless = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed", "stop_reason": "error"});
+        let nameless =
+            json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed", "stop_reason": "error"});
         assert!(items_page_from_value(nameless).is_err());
         let stray = json!({"type": ITEMS_V2_TYPE, "items": [], "listing": "feed",
             "stop_reason": "exhausted", "error": {"class": "transient"}});
@@ -1454,7 +1492,10 @@ mod tests {
         let value = serde_json::to_value(&item).unwrap();
         assert!(value.get("published_at").is_none());
         assert_eq!(value["fields"]["published_label"], "2 weeks ago");
-        assert_eq!(value["fields"]["published_label_observed_at"], "2026-12-20T09:00:00+00:00");
+        assert_eq!(
+            value["fields"]["published_label_observed_at"],
+            "2026-12-20T09:00:00+00:00"
+        );
         let back = item_from_value(value).unwrap();
         assert_eq!(back.published_at, None);
 
@@ -1463,9 +1504,15 @@ mod tests {
         unknown.published_at = None;
         let unknown = unknown.with_published_label("  ", "2026-12-20T09:00:00Z");
         assert!(!unknown.fields.contains_key(PUBLISHED_LABEL_FIELD));
-        assert!(serde_json::to_value(&unknown).unwrap().get("published_at").is_none());
+        assert!(serde_json::to_value(&unknown)
+            .unwrap()
+            .get("published_at")
+            .is_none());
         // A label is never accepted as the date itself.
-        assert!(unknown.with_published_at(Some("2 weeks ago".into())).check().is_err());
+        assert!(unknown
+            .with_published_at(Some("2 weeks ago".into()))
+            .check()
+            .is_err());
     }
 
     // TAC-T-0001 A5 (native and MCP; the CLI side is in rzn_tools_cli).
@@ -1519,18 +1566,18 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for name in [
-            "key",
-            "kind",
-            "url",
-            "author",
-            "published_in",
-        ] {
+        for name in ["key", "kind", "url", "author", "published_in"] {
             assert!(required.contains(&name), "{name} not required");
         }
-        assert!(!required.contains(&"published_at"), "an unknown date stays absent");
+        assert!(
+            !required.contains(&"published_at"),
+            "an unknown date stays absent"
+        );
         let page_required = items_page_schema()["required"].clone();
-        assert!(page_required.as_array().unwrap().contains(&json!("stop_reason")));
+        assert!(page_required
+            .as_array()
+            .unwrap()
+            .contains(&json!("stop_reason")));
         assert!(items_page_schema()["required"].as_array().is_some());
         assert!(description_schema()["required"].as_array().is_some());
     }

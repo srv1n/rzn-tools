@@ -2,6 +2,7 @@
 
 use crate::error::ConnectorError;
 use crate::http::Egress;
+use crate::item::{GetError, GetErrorClass};
 mod item_v2;
 mod yt_dlp;
 
@@ -136,10 +137,19 @@ pub struct ListVideosInput {
     #[serde(default)]
     pub playlist: Option<String>,
 
-    /// Max number of videos to return. When omitted, the connector paginates until YouTube stops
-    /// returning continuation pages.
+    /// Cap on the total number of videos across all pages of the walk. A walk the cap cuts short
+    /// ends with stop_reason `limit` (partial). Omit it to list everything.
     #[serde(default)]
     pub limit: Option<u64>,
+
+    /// Videos per call. Not a cap: a page that is full returns `next_cursor`, and the walk goes on
+    /// until stop_reason is `exhausted`. Omit it to get the whole listing in one call.
+    #[serde(default)]
+    pub page_size: Option<u64>,
+
+    /// `next_cursor` from the previous page of the same channel or playlist.
+    #[serde(default)]
+    pub cursor: Option<String>,
 
     /// Optional RFC3339 timestamp; only include videos published at/after this time.
     #[serde(default)]
@@ -163,6 +173,10 @@ pub struct ListedVideo {
     pub title: String,
     pub url: String,
     pub published_at: Option<String>,
+    /// YouTube's own wording when it gave only a relative time ("2 weeks ago"). `published_at`
+    /// is then an estimate from the time of the call, not a publication time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_label: Option<String>,
     /// UI-friendly channel name. Kept alongside `channel_title` for downstream ergonomics.
     pub channel: Option<String>,
     pub channel_title: Option<String>,
@@ -180,6 +194,12 @@ pub struct ListVideosOutput {
     pub channel_title: Option<String>,
     pub playlist_id: Option<String>,
     pub playlist_title: Option<String>,
+    /// `continue` (call again with `next_cursor`), `exhausted` (the listing ended) or `limit`
+    /// (the cap or the connector's page bound cut it short).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 fn default_resolve_limit() -> u64 {
@@ -524,6 +544,14 @@ fn cutoff_for_filter(filter: UploadDateFilter) -> Option<DateTime<Utc>> {
         UploadDateFilter::ThisMonth => Some(now - Duration::days(30)),
         UploadDateFilter::ThisYear => Some(now - Duration::days(365)),
     }
+}
+
+/// "3 weeks ago", "Streamed 2 days ago": a label, not a time.
+pub(super) fn is_relative_time(raw: &str) -> bool {
+    static RELATIVE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\d+\s+(second|minute|hour|day|week|month|year)s?\s+ago").unwrap()
+    });
+    RELATIVE.is_match(raw)
 }
 
 fn parse_uploaded_timestamp(raw: &str) -> Option<DateTime<Utc>> {
@@ -977,11 +1005,11 @@ impl Connector for YouTubeConnector {
                         }
                     },
                     {
-                        "description": "List playlist videos",
+                        "description": "Walk a playlist 25 videos at a time; repeat with the returned next_cursor until stop_reason is exhausted",
                         "input": {
                             "source": "playlist",
                             "playlist": "PL590L5WQmH8fJ54F9CrK3KrhE6i2yWm9n",
-                            "limit": 10,
+                            "page_size": 25,
                             "output_format": "item_v2"
                         }
                     }
@@ -994,7 +1022,7 @@ impl Connector for YouTubeConnector {
                     "tags": ["video", "media", "social"],
                     "auth_required": false,
                     "supports_output_format": true,
-                    "supports_cursor": false
+                    "supports_cursor": true
                 }),
             );
         }
@@ -1064,7 +1092,7 @@ impl Connector for YouTubeConnector {
                 name: Cow::Borrowed("list"),
                 title: Some("List Channel Or Playlist Videos".into()),
                 description: Some(Cow::Borrowed(
-                    "List channel uploads or playlist videos using native YouTube page data and Innertube continuation pagination. Omit `limit` to paginate until YouTube stops returning videos; pass `limit` for the last N channel uploads or first N playlist items. Key args: channel or playlist, optional limit, published_after or published_within_days, output_format.",
+                    "List channel uploads or playlist videos from YouTube's own pages. With no `page_size` one call walks the whole listing. With `page_size` each call returns that many videos and a `next_cursor`; pass it back as `cursor` until `stop_reason` is `exhausted`. `limit` caps the total across pages and ends the walk with stop_reason `limit` (partial). Any other stop_reason (`error`, `challenge`) is also partial. Key args: channel or playlist, optional page_size, cursor, limit, published_after or published_within_days, output_format.",
                 )),
                 input_schema: Arc::new(
                     list_schema
@@ -1147,6 +1175,8 @@ impl Connector for YouTubeConnector {
                                 channel: None,
                                 playlist: Some(playlist),
                                 limit: None,
+                                page_size: None,
+                                cursor: None,
                                 published_after: None,
                                 published_within_days: None,
                                 output_format: input.output_format,
@@ -1162,6 +1192,8 @@ impl Connector for YouTubeConnector {
                                 channel: Some(channel),
                                 playlist: None,
                                 limit: None,
+                                page_size: None,
+                                cursor: None,
                                 published_after: None,
                                 published_within_days: None,
                                 output_format: input.output_format,
@@ -1174,6 +1206,15 @@ impl Connector for YouTubeConnector {
                 let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
                 let watch_html = fetch_youtube_watch_html(&client, &video_id).await?;
                 let player = extract_player_response(&watch_html)?;
+                if want_item {
+                    // Per key: a video YouTube says is gone answers `gone`; one it will not
+                    // play for another reason is a typed failure, never a deletion.
+                    if let Some((code, reason)) = playability_problem(&player) {
+                        return structured_result(&item_v2::unplayable_answer(
+                            &video_id, code, &reason,
+                        ));
+                    }
+                }
                 classify_player_response(&player, &video_id)?;
                 let mut video_info = parse_video_details(&player, &video_id)?;
                 if video_info.chapters.is_empty() {
@@ -1207,8 +1248,11 @@ impl Connector for YouTubeConnector {
                             Err(*code)
                         }
                     };
-                    let item = item_v2::video_item(&video_id, &video_info, fetched)?;
-                    return structured_result(&item);
+                    // A video without captions yet is owed, not gone: a typed failure per key.
+                    return match item_v2::video_answer(&video_id, &video_info, fetched) {
+                        Ok(item) => structured_result(&item),
+                        Err(batch) => structured_result(&batch),
+                    };
                 }
                 let (chapters_out, transcript_out) = match transcript {
                     Ok(fetched) => {
@@ -1471,30 +1515,46 @@ async fn list_videos_call_result(
 ) -> Result<CallToolResult, ConnectorError> {
     let output_format = input.output_format;
     let listing = item_v2::listing_kind(&input, effective_list_source(&input)?);
-    let out = list_videos_output(egress, input).await?;
+    let (mut out, end) = list_videos_page(egress, &input).await?;
 
     if output_format == OutputFormat::ItemV2 {
-        return structured_result(&item_v2::listing_page(listing, &out));
+        return structured_result(&item_v2::listing_page(listing, &out, end));
     }
 
+    match end {
+        ListEnd::Error(error) => return Err(ConnectorError::Other(error.to_string())),
+        ListEnd::Challenge(message) => return Err(ConnectorError::Other(message)),
+        ListEnd::Continue(cursor) => {
+            out.stop_reason = Some("continue".to_string());
+            out.next_cursor = Some(cursor);
+        }
+        ListEnd::Exhausted => out.stop_reason = Some("exhausted".to_string()),
+        ListEnd::Limit => out.stop_reason = Some("limit".to_string()),
+    }
+    if out.entries.is_empty() && input.cursor.is_none() {
+        return Err(ConnectorError::Other(EMPTY_LIST_MESSAGE.to_string()));
+    }
     let text = serde_json::to_string(&out)?;
     structured_result_with_text(&out, Some(text))
 }
 
-async fn list_videos_output(
+const EMPTY_LIST_MESSAGE: &str = "YouTube list page did not contain any video entries";
+
+/// One call of the list tool: a page of the walk, or all of it when no `page_size` is given.
+async fn list_videos_page(
     egress: &Egress,
-    input: ListVideosInput,
-) -> Result<ListVideosOutput, ConnectorError> {
-    let source = effective_list_source(&input)?;
+    input: &ListVideosInput,
+) -> Result<(ListVideosOutput, ListEnd), ConnectorError> {
+    let source = effective_list_source(input)?;
     let client = youtube_http_client(egress, None)?;
 
-    let after = if let Some(days) = input.published_within_days {
+    let published_after = if let Some(days) = input.published_within_days {
         Some(Utc::now() - Duration::days(days as i64))
     } else {
         input.published_after.as_deref().and_then(parse_rfc3339)
     };
 
-    let (mut videos, channel_id, channel_title, playlist_id, playlist_title) = match source {
+    let (scope, url, channel_id, playlist_id) = match source {
         ListSource::Channel => {
             let Some(ch) = input.channel.as_deref().filter(|s| !s.trim().is_empty()) else {
                 return Err(ConnectorError::InvalidParams(
@@ -1510,8 +1570,12 @@ async fn list_videos_output(
                             .to_string(),
                     )
                 })?;
-            let listed = list_channel_videos_native(&client, &cid, input.limit, after).await?;
-            (listed.videos, Some(cid), listed.title, None, None)
+            (
+                format!("channel:{cid}"),
+                format!("https://www.youtube.com/channel/{cid}/videos?hl=en"),
+                Some(cid),
+                None,
+            )
         }
         ListSource::Playlist => {
             let Some(pl) = input.playlist.as_deref().filter(|s| !s.trim().is_empty()) else {
@@ -1526,27 +1590,58 @@ async fn list_videos_output(
                         .to_string(),
                 )
             })?;
-            let listed = list_playlist_videos_native(&client, &pid, input.limit, after).await?;
-            (listed.videos, None, None, Some(pid), listed.title)
+            (
+                format!("playlist:{pid}"),
+                format!("https://www.youtube.com/playlist?list={pid}&hl=en"),
+                None,
+                Some(pid),
+            )
         }
     };
 
+    let pages = LivePages {
+        client: &client,
+        url,
+        source,
+    };
+    let request = ListRequest {
+        source,
+        scope: &scope,
+        cursor: input.cursor.as_deref().filter(|c| !c.trim().is_empty()),
+        page_size: input.page_size.map(|size| size.max(1) as usize),
+        limit: input.limit,
+        published_after,
+    };
+    let mut page = list_page(&pages, &request).await?;
+
+    let (channel_title, playlist_title) = match source {
+        ListSource::Channel => (page.title.clone(), None),
+        ListSource::Playlist => (None, page.title.clone()),
+    };
     finalize_list_entries(
-        &mut videos,
+        &mut page.videos,
         source,
         channel_id.as_deref(),
         playlist_id.as_deref(),
         playlist_title.as_deref(),
     );
+    for video in &mut page.videos {
+        video.index += page.first_index;
+    }
 
-    Ok(ListVideosOutput {
-        entries: videos,
-        source,
-        channel_id,
-        channel_title,
-        playlist_id,
-        playlist_title,
-    })
+    Ok((
+        ListVideosOutput {
+            entries: page.videos,
+            source,
+            channel_id,
+            channel_title,
+            playlist_id,
+            playlist_title,
+            stop_reason: None,
+            next_cursor: None,
+        },
+        page.end,
+    ))
 }
 
 fn effective_list_source(input: &ListVideosInput) -> Result<ListSource, ConnectorError> {
@@ -1809,76 +1904,395 @@ struct YouTubeListInitialPage {
     list_title: Option<String>,
 }
 
+/// How one list call ended.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ListEnd {
+    /// More to read: the cursor for the next call.
+    Continue(String),
+    /// YouTube named no further page.
+    Exhausted,
+    /// The caller's total cap or the connector's own page bound cut the walk short.
+    Limit,
+    /// A consent or bot wall answered instead of the listing.
+    Challenge(String),
+    Error(GetError),
+}
+
 #[derive(Debug)]
-struct YouTubeListedVideos {
+struct ListedPage {
     videos: Vec<ListedVideo>,
     title: Option<String>,
+    /// Videos the walk returned before this call.
+    first_index: u64,
+    end: ListEnd,
 }
 
-async fn list_channel_videos_native(
-    client: &HttpClient,
-    channel_id: &str,
-    limit: Option<u64>,
-    published_after: Option<DateTime<Utc>>,
-) -> Result<YouTubeListedVideos, ConnectorError> {
-    list_youtube_url_videos_native(
-        client,
-        &format!("https://www.youtube.com/channel/{channel_id}/videos?hl=en"),
-        ListSource::Channel,
-        limit,
-        published_after,
-    )
-    .await
+/// Where a walk is, carried between calls. It holds a position and the marks of the native
+/// pages already read (to catch a cycle of any length), never the keys.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ListCursor {
+    /// The scope the walk belongs to: `playlist:<id>` or `channel:<id>`.
+    s: String,
+    /// YouTube's continuation token for the native page to read; absent on the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t: Option<String>,
+    /// Videos of that native page already returned.
+    #[serde(default)]
+    o: usize,
+    /// Videos returned so far, for the total cap.
+    #[serde(default)]
+    n: u64,
+    /// Native pages read so far, for the page bound.
+    #[serde(default)]
+    p: usize,
+    /// Marks of the continuation tokens already followed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    h: Vec<String>,
 }
 
-async fn list_playlist_videos_native(
-    client: &HttpClient,
-    playlist_id: &str,
-    limit: Option<u64>,
-    published_after: Option<DateTime<Utc>>,
-) -> Result<YouTubeListedVideos, ConnectorError> {
-    list_youtube_url_videos_native(
-        client,
-        &format!("https://www.youtube.com/playlist?list={playlist_id}&hl=en"),
-        ListSource::Playlist,
-        limit,
-        published_after,
-    )
-    .await
-}
-
-async fn list_youtube_url_videos_native(
-    client: &HttpClient,
-    url: &str,
-    source: ListSource,
-    limit: Option<u64>,
-    published_after: Option<DateTime<Utc>>,
-) -> Result<YouTubeListedVideos, ConnectorError> {
-    let mut last_error = None;
-    for attempt in 0..3 {
-        let html = fetch_youtube_html(client, url).await?;
-        let initial = parse_youtube_list_initial_page(&html, source)?;
-        let title = initial.list_title.clone();
-        match collect_youtube_list_pages(client, initial, source, limit, published_after).await {
-            Ok(videos) => return Ok(YouTubeListedVideos { videos, title }),
-            Err(err) if is_empty_youtube_list_error(&err) && attempt < 2 => {
-                last_error = Some(err);
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
+impl ListCursor {
+    fn encode(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(self).unwrap_or_default())
     }
 
-    Err(last_error.unwrap_or_else(|| {
-        ConnectorError::Other("YouTube list page did not contain any video entries".to_string())
-    }))
+    fn decode(raw: &str, scope: &str) -> Result<Self, ConnectorError> {
+        use base64::Engine as _;
+        let invalid = || {
+            ConnectorError::InvalidParams(
+                "cursor is not a next_cursor of this tool; start the listing again without it"
+                    .to_string(),
+            )
+        };
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(raw.trim())
+            .map_err(|_| invalid())?;
+        let cursor: ListCursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if cursor.s != scope {
+            return Err(ConnectorError::InvalidParams(format!(
+                "cursor belongs to {}, not {scope}; a walk keeps one channel or playlist",
+                cursor.s
+            )));
+        }
+        Ok(cursor)
+    }
 }
 
-fn is_empty_youtube_list_error(err: &ConnectorError) -> bool {
-    matches!(
-        err,
-        ConnectorError::Other(msg) if msg == "YouTube list page did not contain any video entries"
+/// A short stable mark of a continuation token (FNV-1a), so the cursor stays small.
+fn token_mark(token: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in token.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn list_error(class: GetErrorClass, code: &str, message: impl Into<String>) -> GetError {
+    GetError {
+        class,
+        retry_after_s: None,
+        code: Some(code.to_string()),
+        message: Some(message.into()),
+    }
+}
+
+/// An HTTP status that is not a success, as a typed failure. `Retry-After` is kept when it is a
+/// number of seconds.
+fn status_error(status: u16, retry_after: Option<&str>) -> GetError {
+    let class = match status {
+        429 => GetErrorClass::RateLimited,
+        500..=599 | 408 => GetErrorClass::Transient,
+        _ => GetErrorClass::Permanent,
+    };
+    GetError {
+        class,
+        retry_after_s: retry_after.and_then(|value| value.trim().parse::<u64>().ok()),
+        code: Some(format!("http_{status}")),
+        message: None,
+    }
+}
+
+async fn checked_response(
+    sent: Result<reqwest::Response, reqwest::Error>,
+) -> Result<reqwest::Response, GetError> {
+    let response = sent.map_err(|error| {
+        let code = if error.is_timeout() {
+            "timeout"
+        } else {
+            "transport"
+        };
+        list_error(
+            GetErrorClass::Transient,
+            code,
+            error.without_url().to_string(),
+        )
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok());
+    Err(status_error(status.as_u16(), retry_after))
+}
+
+fn body_error(error: reqwest::Error) -> GetError {
+    list_error(
+        GetErrorClass::Transient,
+        "body",
+        error.without_url().to_string(),
     )
+}
+
+/// A consent page or a bot wall instead of the listing.
+fn is_challenge_page(html: &str) -> bool {
+    !html.contains("ytInitialData")
+        && (html.contains("consent.youtube.com")
+            || html.contains("google.com/sorry")
+            || html.contains("unusual traffic"))
+}
+
+/// Where the list engine reads YouTube's pages from: the network, or a recording in tests.
+trait ListPages {
+    async fn initial(&self) -> Result<YouTubeListInitialPage, ListEnd>;
+    async fn continuation(
+        &self,
+        config: &YouTubeInnertubeConfig,
+        token: &str,
+    ) -> Result<Value, GetError>;
+}
+
+struct LivePages<'a> {
+    client: &'a HttpClient,
+    url: String,
+    source: ListSource,
+}
+
+impl ListPages for LivePages<'_> {
+    async fn initial(&self) -> Result<YouTubeListInitialPage, ListEnd> {
+        let html = checked_response(self.client.get(&self.url).send().await)
+            .await
+            .map_err(ListEnd::Error)?
+            .text()
+            .await
+            .map_err(|error| ListEnd::Error(body_error(error)))?;
+        if is_challenge_page(&html) {
+            return Err(ListEnd::Challenge(
+                "YouTube answered a consent or bot-check page instead of the listing".to_string(),
+            ));
+        }
+        parse_youtube_list_initial_page(&html, self.source).map_err(|error| {
+            ListEnd::Error(list_error(
+                GetErrorClass::Permanent,
+                "youtube_data_unparsable",
+                error.to_string(),
+            ))
+        })
+    }
+
+    async fn continuation(
+        &self,
+        config: &YouTubeInnertubeConfig,
+        token: &str,
+    ) -> Result<Value, GetError> {
+        let url = format!(
+            "https://www.youtube.com/youtubei/v1/browse?key={}&prettyPrint=false",
+            config.api_key
+        );
+        let mut request = self
+            .client
+            .post(url)
+            .header("content-type", "application/json")
+            .header("origin", "https://www.youtube.com")
+            .header("x-youtube-client-name", &config.client_name)
+            .header("x-youtube-client-version", &config.client_version)
+            .header("user-agent", &config.user_agent);
+        if let Some(visitor_data) = config.visitor_data.as_deref() {
+            request = request.header("x-goog-visitor-id", visitor_data);
+        }
+        let sent = request
+            .json(&json!({
+                "context": config.context,
+                "continuation": token,
+            }))
+            .send()
+            .await;
+        checked_response(sent)
+            .await?
+            .json()
+            .await
+            .map_err(body_error)
+    }
+}
+
+struct ListRequest<'a> {
+    source: ListSource,
+    scope: &'a str,
+    cursor: Option<&'a str>,
+    /// Videos per call; not a cap.
+    page_size: Option<usize>,
+    /// Cap on the whole walk.
+    limit: Option<u64>,
+    published_after: Option<DateTime<Utc>>,
+}
+
+/// Reads one call's worth of a channel or playlist listing. YouTube's own pages hold about a
+/// hundred videos; a smaller `page_size` splits one across calls and the cursor remembers how far
+/// into it the walk is. The walk ends `exhausted` only when YouTube names no further page. A
+/// repeated continuation token, the page bound, the total cap and any failed read all end it
+/// partial, with whatever was read.
+async fn list_page<P: ListPages>(
+    pages: &P,
+    request: &ListRequest<'_>,
+) -> Result<ListedPage, ConnectorError> {
+    let mut state = match request.cursor {
+        Some(raw) => ListCursor::decode(raw, request.scope)?,
+        None => ListCursor {
+            s: request.scope.to_string(),
+            ..ListCursor::default()
+        },
+    };
+    let first_index = state.n;
+    let stopped = |videos, title, end| ListedPage {
+        videos,
+        title,
+        first_index,
+        end,
+    };
+    if request.limit.is_some_and(|limit| state.n >= limit) {
+        return Ok(stopped(Vec::new(), None, ListEnd::Limit));
+    }
+
+    // YouTube now and then serves a first page with no entries; ask again before believing it.
+    let mut attempt = 0;
+    let initial = loop {
+        let initial = match pages.initial().await {
+            Ok(initial) => initial,
+            Err(end) => return Ok(stopped(Vec::new(), None, end)),
+        };
+        let mut probe = Vec::new();
+        append_videos_from_value(
+            &initial.root,
+            request.source,
+            None,
+            None,
+            Some(1),
+            &mut HashSet::new(),
+            &mut probe,
+        );
+        let empty = probe.is_empty() && extract_continuation_token(&initial.root).is_none();
+        if state.t.is_some() || !empty {
+            break initial;
+        }
+        attempt += 1;
+        if attempt >= 3 {
+            return Ok(stopped(
+                Vec::new(),
+                initial.list_title,
+                ListEnd::Error(list_error(
+                    GetErrorClass::Transient,
+                    "empty_list_page",
+                    EMPTY_LIST_MESSAGE,
+                )),
+            ));
+        }
+    };
+
+    let title = initial.list_title;
+    let mut config = initial.config;
+    let fallback_channel_title = initial.fallback_channel_title;
+    let mut native = match &state.t {
+        None => initial.root,
+        Some(token) => match pages.continuation(&config, token).await {
+            Ok(page) => page,
+            Err(error) => return Ok(stopped(Vec::new(), title, ListEnd::Error(error))),
+        },
+    };
+
+    let mut out: Vec<ListedVideo> = Vec::new();
+    let mut returned = HashSet::new();
+    let end = loop {
+        if let Some(visitor_data) = extract_visitor_data(&native) {
+            config.visitor_data = Some(visitor_data);
+        }
+        let mut listed = Vec::new();
+        let hit_date_cutoff = append_videos_from_value(
+            &native,
+            request.source,
+            fallback_channel_title.as_deref(),
+            request.published_after,
+            None,
+            &mut HashSet::new(),
+            &mut listed,
+        );
+
+        let mut full = None;
+        while state.o < listed.len() {
+            let emitted = state.n + out.len() as u64;
+            if request.limit.is_some_and(|limit| emitted >= limit) {
+                full = Some(ListEnd::Limit);
+                break;
+            }
+            if request.page_size.is_some_and(|size| out.len() >= size) {
+                state.n = emitted;
+                full = Some(ListEnd::Continue(state.encode()));
+                break;
+            }
+            let video = listed[state.o].clone();
+            state.o += 1;
+            if returned.insert(video.id.clone()) {
+                out.push(video);
+            }
+        }
+        if let Some(end) = full {
+            break end;
+        }
+
+        // This native page is read. Is there another?
+        let emitted = state.n + out.len() as u64;
+        if hit_date_cutoff {
+            break ListEnd::Exhausted;
+        }
+        let Some(next) = extract_continuation_token(&native) else {
+            break ListEnd::Exhausted;
+        };
+        let mark = token_mark(&next);
+        if state.t.as_deref() == Some(next.as_str()) || state.h.contains(&mark) {
+            tracing::warn!(
+                scope = request.scope,
+                "YouTube repeated a continuation token"
+            );
+            break ListEnd::Error(list_error(
+                GetErrorClass::Permanent,
+                "cursor_cycle",
+                "YouTube repeated a continuation token; the listing is incomplete",
+            ));
+        }
+        if state.p + 1 >= YOUTUBE_LIST_MAX_PAGES {
+            break ListEnd::Limit;
+        }
+        if request.limit.is_some_and(|limit| emitted >= limit) {
+            break ListEnd::Limit;
+        }
+        state.h.push(mark);
+        state.t = Some(next.clone());
+        state.o = 0;
+        state.p += 1;
+        if request.page_size.is_some_and(|size| out.len() >= size) {
+            state.n = emitted;
+            break ListEnd::Continue(state.encode());
+        }
+        native = match pages.continuation(&config, &next).await {
+            Ok(page) => page,
+            Err(error) => break ListEnd::Error(error),
+        };
+    };
+
+    Ok(stopped(out, title, end))
 }
 
 async fn fetch_youtube_html(client: &HttpClient, url: &str) -> Result<String, ConnectorError> {
@@ -1969,106 +2383,6 @@ fn parse_channel_videos_from_page(html: &str) -> Result<Vec<ListedVideo>, Connec
     }
 
     Ok(videos)
-}
-
-async fn collect_youtube_list_pages(
-    client: &HttpClient,
-    initial: YouTubeListInitialPage,
-    source: ListSource,
-    limit: Option<u64>,
-    published_after: Option<DateTime<Utc>>,
-) -> Result<Vec<ListedVideo>, ConnectorError> {
-    let max_items = limit.map(|limit| limit as usize);
-    if max_items == Some(0) {
-        return Ok(Vec::new());
-    }
-
-    let mut config = initial.config;
-    let fallback_channel_title = initial.fallback_channel_title;
-    let mut page = initial.root;
-    let mut seen_continuations = HashSet::new();
-    let mut seen_ids = HashSet::new();
-    let mut videos = Vec::new();
-
-    for page_num in 0..YOUTUBE_LIST_MAX_PAGES {
-        let hit_date_cutoff = append_videos_from_value(
-            &page,
-            source,
-            fallback_channel_title.as_deref(),
-            published_after,
-            max_items,
-            &mut seen_ids,
-            &mut videos,
-        );
-        if max_items.is_some_and(|max| videos.len() >= max) || hit_date_cutoff {
-            break;
-        }
-
-        let Some(continuation) = extract_continuation_token(&page) else {
-            break;
-        };
-        if !seen_continuations.insert(continuation.clone()) {
-            tracing::warn!(
-                source = ?source,
-                "YouTube list pagination returned a repeated continuation token"
-            );
-            break;
-        }
-
-        page = fetch_youtube_browse_continuation(client, &config, &continuation).await?;
-        if let Some(visitor_data) = extract_visitor_data(&page) {
-            config.visitor_data = Some(visitor_data);
-        }
-
-        if page_num + 1 == YOUTUBE_LIST_MAX_PAGES {
-            return Err(ConnectorError::Other(format!(
-                "YouTube list pagination exceeded {YOUTUBE_LIST_MAX_PAGES} pages"
-            )));
-        }
-    }
-
-    if videos.is_empty() {
-        return Err(ConnectorError::Other(
-            "YouTube list page did not contain any video entries".to_string(),
-        ));
-    }
-
-    Ok(videos)
-}
-
-async fn fetch_youtube_browse_continuation(
-    client: &HttpClient,
-    config: &YouTubeInnertubeConfig,
-    continuation: &str,
-) -> Result<Value, ConnectorError> {
-    let url = format!(
-        "https://www.youtube.com/youtubei/v1/browse?key={}&prettyPrint=false",
-        config.api_key
-    );
-    let mut request = client
-        .post(url)
-        .header("content-type", "application/json")
-        .header("origin", "https://www.youtube.com")
-        .header("x-youtube-client-name", &config.client_name)
-        .header("x-youtube-client-version", &config.client_version)
-        .header("user-agent", &config.user_agent);
-    if let Some(visitor_data) = config.visitor_data.as_deref() {
-        request = request.header("x-goog-visitor-id", visitor_data);
-    }
-
-    request
-        .json(&json!({
-            "context": config.context,
-            "continuation": continuation,
-        }))
-        .send()
-        .await
-        .map_err(ConnectorError::HttpRequest)?
-        .error_for_status()
-        .map_err(ConnectorError::HttpRequest)?
-        .json()
-        .await
-        .map_err(ConnectorError::HttpRequest)
 }
 
 fn append_videos_from_value(
@@ -2524,6 +2838,7 @@ fn listed_video_from_renderer(
                 .and_then(|unix_seconds| DateTime::<Utc>::from_timestamp(unix_seconds, 0))
                 .map(|dt| dt.to_rfc3339())
         });
+    let published_label = published_at.clone().filter(|raw| is_relative_time(raw));
     let channel_title = renderer
         .get("ownerText")
         .and_then(json_text)
@@ -2536,6 +2851,7 @@ fn listed_video_from_renderer(
         url: format!("https://www.youtube.com/watch?v={id}"),
         id,
         title,
+        published_label,
         published_at,
         channel: channel_title.clone(),
         channel_title,
@@ -2568,9 +2884,9 @@ fn listed_video_from_lockup_view_model(
         .and_then(|value| value.get("lockupMetadataViewModel"))
         .and_then(|value| value.get("title"))
         .and_then(view_model_text)?;
-    let published_at = lockup_metadata_text_parts(renderer)
-        .into_iter()
-        .find_map(|text| parse_video_date(&text));
+    let parts = lockup_metadata_text_parts(renderer);
+    let published_label = parts.iter().find(|text| is_relative_time(text)).cloned();
+    let published_at = parts.iter().find_map(|text| parse_video_date(text));
     let channel_title = fallback_channel_title.map(ToString::to_string);
     let channel_id = extract_channel_id_from_value(renderer);
 
@@ -2579,6 +2895,7 @@ fn listed_video_from_lockup_view_model(
         url: format!("https://www.youtube.com/watch?v={id}"),
         id,
         title,
+        published_label,
         published_at,
         channel: channel_title.clone(),
         channel_title,
@@ -2607,16 +2924,16 @@ fn listed_video_from_playlist_renderer(renderer: &Value) -> Option<ListedVideo> 
         .or_else(|| renderer.get("longBylineText").and_then(json_text))
         .or_else(|| renderer.get("ownerText").and_then(json_text));
     let channel_id = extract_channel_id_from_value(renderer);
-    let published_at = renderer
-        .get("publishedTimeText")
-        .and_then(json_text)
-        .and_then(|raw| parse_video_date(&raw));
+    let published_text = renderer.get("publishedTimeText").and_then(json_text);
+    let published_label = published_text.clone().filter(|raw| is_relative_time(raw));
+    let published_at = published_text.and_then(|raw| parse_video_date(&raw));
 
     Some(ListedVideo {
         index: 0,
         url: format!("https://www.youtube.com/watch?v={id}"),
         id,
         title,
+        published_label,
         published_at,
         channel: channel_title.clone(),
         channel_title,
@@ -3012,13 +3329,16 @@ fn extract_player_response(watch_html: &str) -> Result<Value, ConnectorError> {
     })
 }
 
-fn classify_player_response(player: &Value, video_id: &str) -> Result<(), ConnectorError> {
+/// Why YouTube will not play a video, as a code and its own wording; `None` when it plays.
+/// `video_gone` is only for YouTube saying the video does not exist any more. A private video,
+/// a regional block and an age gate are access problems, not deletions.
+fn playability_problem(player: &Value) -> Option<(&'static str, String)> {
     let status = player
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
         .unwrap_or("OK");
     if status == "OK" {
-        return Ok(());
+        return None;
     }
 
     let reason = player
@@ -3028,15 +3348,39 @@ fn classify_player_response(player: &Value, video_id: &str) -> Result<(), Connec
     let lower = reason.to_ascii_lowercase();
     let code = if lower.contains("age") {
         "age_restricted"
-    } else if lower.contains("private")
-        || lower.contains("unavailable")
-        || lower.contains("removed")
+    } else if lower.contains("country") || lower.contains("region") || lower.contains("location") {
+        "geo_blocked"
+    } else if lower.contains("private") {
+        "video_private"
+    } else if lower.contains("removed")
+        || lower.contains("deleted")
+        || lower.contains("terminated")
+        || lower.contains("no longer available")
+        || lower.contains("available anymore")
+        || matches!(
+            lower.trim().trim_end_matches('.'),
+            "video unavailable" | "this video is unavailable"
+        )
     {
+        "video_gone"
+    } else if lower.contains("unavailable") {
         "video_unavailable"
     } else if lower.contains("traffic") || lower.contains("ip address") {
         "ip_blocked"
     } else {
         "video_unplayable"
+    };
+    Some((code, reason.to_string()))
+}
+
+fn classify_player_response(player: &Value, video_id: &str) -> Result<(), ConnectorError> {
+    let Some((code, reason)) = playability_problem(player) else {
+        return Ok(());
+    };
+    // The raw output keeps its one code for every unavailable video.
+    let code = match code {
+        "video_gone" | "video_private" | "geo_blocked" => "video_unavailable",
+        other => other,
     };
     Err(ConnectorError::InvalidInput(format!(
         "{code}: YouTube rejected playback for '{video_id}': {reason}"
@@ -4171,6 +4515,8 @@ mod tests {
             channel: None,
             playlist: Some("PLVeoizpP6tgCPDmPf2O8F1di6-5NxFLOY".to_string()),
             limit: None,
+            page_size: None,
+            cursor: None,
             published_after: None,
             published_within_days: None,
             output_format: OutputFormat::Raw,
@@ -4188,6 +4534,7 @@ mod tests {
                 title: "First".to_string(),
                 url: "https://www.youtube.com/watch?v=abc123xyz00".to_string(),
                 published_at: None,
+                published_label: None,
                 channel: None,
                 channel_title: Some("Creator".to_string()),
                 channel_id: Some("UCcreator".to_string()),
@@ -4200,6 +4547,7 @@ mod tests {
                 title: "Second".to_string(),
                 url: "https://www.youtube.com/watch?v=def456xyz00".to_string(),
                 published_at: None,
+                published_label: None,
                 channel: Some("Creator".to_string()),
                 channel_title: Some("Creator".to_string()),
                 channel_id: None,
@@ -4441,5 +4789,421 @@ mod tests {
             extract_continuation_token(&response).as_deref(),
             Some("third-page")
         );
+    }
+
+    // ---- Paged listing (TAC-T-0002) ----
+
+    use crate::item::{
+        items_page_from_value, ItemsPage, Listing, StopReason, Walk, WalkEnd, WalkStep,
+    };
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    fn native_page(ids: &[&str], next: Option<&str>) -> Value {
+        let mut items: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({"playlistVideoRenderer": {
+                    "videoId": id,
+                    "title": {"simpleText": format!("Video {id}")},
+                    "shortBylineText": {"runs": [{"text": "Creator"}]}
+                }})
+            })
+            .collect();
+        if let Some(token) = next {
+            items.push(
+                json!({"continuationItemRenderer": {"continuationEndpoint": {
+                    "continuationCommand": {"token": token}
+                }}}),
+            );
+        }
+        json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "continuationItems": items
+        }}]})
+    }
+
+    /// A recorded playlist: its first page and the page each continuation token answers.
+    struct RecordedPages {
+        first: Value,
+        next: HashMap<String, Result<Value, GetError>>,
+        fetched: RefCell<Vec<String>>,
+    }
+
+    impl RecordedPages {
+        fn new(first: Value, next: Vec<(&str, Result<Value, GetError>)>) -> Self {
+            Self {
+                first,
+                next: next
+                    .into_iter()
+                    .map(|(token, page)| (token.to_string(), page))
+                    .collect(),
+                fetched: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// Five videos over three native pages of 2, 2 and 1.
+        fn five() -> Self {
+            Self::new(
+                native_page(&["v1", "v2"], Some("t2")),
+                vec![
+                    ("t2", Ok(native_page(&["v3", "v4"], Some("t3")))),
+                    ("t3", Ok(native_page(&["v5"], None))),
+                ],
+            )
+        }
+    }
+
+    impl ListPages for RecordedPages {
+        async fn initial(&self) -> Result<YouTubeListInitialPage, ListEnd> {
+            Ok(YouTubeListInitialPage {
+                config: YouTubeInnertubeConfig {
+                    api_key: "key".into(),
+                    context: json!({}),
+                    client_name: "1".into(),
+                    client_version: "2".into(),
+                    visitor_data: None,
+                    user_agent: "test".into(),
+                },
+                root: self.first.clone(),
+                fallback_channel_title: None,
+                list_title: Some("Recorded playlist".into()),
+            })
+        }
+
+        async fn continuation(
+            &self,
+            _config: &YouTubeInnertubeConfig,
+            token: &str,
+        ) -> Result<Value, GetError> {
+            self.fetched.borrow_mut().push(token.to_string());
+            self.next
+                .get(token)
+                .cloned()
+                .unwrap_or_else(|| panic!("no recorded page for {token}"))
+        }
+    }
+
+    const SCOPE: &str = "playlist:PLrecorded";
+
+    async fn one_call(
+        pages: &RecordedPages,
+        cursor: Option<&str>,
+        page_size: Option<usize>,
+        limit: Option<u64>,
+    ) -> ItemsPage {
+        let request = ListRequest {
+            source: ListSource::Playlist,
+            scope: SCOPE,
+            cursor,
+            page_size,
+            limit,
+            published_after: None,
+        };
+        let listed = list_page(pages, &request).await.expect("list call");
+        let out = ListVideosOutput {
+            entries: listed.videos,
+            source: ListSource::Playlist,
+            channel_id: None,
+            channel_title: None,
+            playlist_id: Some("PLrecorded".into()),
+            playlist_title: listed.title,
+            stop_reason: None,
+            next_cursor: None,
+        };
+        let page = item_v2::listing_page(Listing::Full, &out, listed.end);
+        // What a caller reads is the serialized page, checked.
+        items_page_from_value(serde_json::to_value(&page).unwrap()).expect("a valid page")
+    }
+
+    /// Follows the listing the way a caller does, with the shared walk guard.
+    async fn walk(
+        pages: &RecordedPages,
+        page_size: Option<usize>,
+        limit: Option<u64>,
+    ) -> (Vec<ItemsPage>, WalkEnd) {
+        let mut guard = Walk::new(50);
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = one_call(pages, cursor.as_deref(), page_size, limit).await;
+            let step = guard.accept(&page);
+            out.push(page);
+            match step {
+                WalkStep::Next(next) => cursor = Some(next),
+                WalkStep::Done(end) => return (out, end),
+            }
+        }
+    }
+
+    fn keys(pages: &[ItemsPage]) -> Vec<String> {
+        pages
+            .iter()
+            .flat_map(|page| page.items.iter().map(|item| item.key.clone()))
+            .collect()
+    }
+
+    fn all_five() -> Vec<String> {
+        (1..=5).map(|n| format!("youtube:video:v{n}")).collect()
+    }
+
+    // TAC-T-0002 A1.
+    #[tokio::test]
+    async fn small_pages_reach_natural_exhaustion_without_losing_keys() {
+        for page_size in [1usize, 2, 3, 4, 5, 6] {
+            let recorded = RecordedPages::five();
+            let (pages, end) = walk(&recorded, Some(page_size), None).await;
+            assert_eq!(
+                keys(&pages),
+                all_five(),
+                "page_size {page_size}: every key once, in order"
+            );
+            assert_eq!(
+                end,
+                WalkEnd {
+                    stop_reason: StopReason::Exhausted,
+                    complete: true,
+                    problem: None
+                },
+                "page_size {page_size}"
+            );
+            for page in &pages {
+                assert_eq!(page.listing, Listing::Full, "a small page is not a feed");
+                assert!(page.items.len() <= page_size);
+            }
+            let (last, earlier) = pages.split_last().unwrap();
+            assert_eq!(last.stop_reason, StopReason::Exhausted);
+            assert!(earlier
+                .iter()
+                .all(|page| page.stop_reason == StopReason::Continue));
+            assert_eq!(
+                pages.len(),
+                5usize.div_ceil(page_size).max(1),
+                "page_size {page_size}"
+            );
+        }
+
+        // One call with no page size is the same walk.
+        let recorded = RecordedPages::five();
+        let (pages, end) = walk(&recorded, None, None).await;
+        assert_eq!((pages.len(), keys(&pages)), (1, all_five()));
+        assert!(end.complete);
+        assert_eq!(
+            *recorded.fetched.borrow(),
+            vec!["t2".to_string(), "t3".to_string()]
+        );
+    }
+
+    // TAC-T-0002 A2.
+    #[tokio::test]
+    async fn a_total_cap_ends_the_walk_partial_with_limit() {
+        for (page_size, limit) in [
+            (None, 3u64),
+            (Some(2usize), 3),
+            (Some(1), 4),
+            (Some(2), 2),
+            (None, 2),
+        ] {
+            let recorded = RecordedPages::five();
+            let (pages, end) = walk(&recorded, page_size, Some(limit)).await;
+            assert_eq!(
+                keys(&pages),
+                all_five()[..limit as usize],
+                "{page_size:?}/{limit}"
+            );
+            assert_eq!(end.stop_reason, StopReason::Limit, "{page_size:?}/{limit}");
+            assert!(!end.complete, "a capped walk is partial");
+            let last = pages.last().unwrap();
+            assert_eq!((last.listing, &last.next_cursor), (Listing::Full, &None));
+        }
+        // A cap the listing never reaches does not make it partial.
+        for limit in [5u64, 6, 100] {
+            let recorded = RecordedPages::five();
+            let (pages, end) = walk(&recorded, Some(2), Some(limit)).await;
+            assert_eq!(keys(&pages), all_five());
+            assert!(
+                end.complete && end.stop_reason == StopReason::Exhausted,
+                "limit {limit}"
+            );
+        }
+    }
+
+    // TAC-T-0002 A3.
+    #[tokio::test]
+    async fn a_repeating_token_stops_the_walk_partial() {
+        // t2 -> t3 -> t2: a cycle of two, across calls and within one call.
+        let cyclic = || {
+            RecordedPages::new(
+                native_page(&["v1", "v2"], Some("t2")),
+                vec![
+                    ("t2", Ok(native_page(&["v3", "v4"], Some("t3")))),
+                    ("t3", Ok(native_page(&["v5"], Some("t2")))),
+                ],
+            )
+        };
+        for page_size in [None, Some(1usize), Some(2), Some(3)] {
+            let recorded = cyclic();
+            let (pages, end) = walk(&recorded, page_size, None).await;
+            assert_eq!(
+                keys(&pages),
+                all_five(),
+                "{page_size:?}: what was read is kept"
+            );
+            assert_eq!(end.stop_reason, StopReason::Error, "{page_size:?}");
+            assert!(
+                !end.complete,
+                "{page_size:?}: a cycle is never a complete walk"
+            );
+            let last = pages.last().unwrap();
+            let error = last.error.as_ref().expect("a typed error");
+            assert_eq!(error.code.as_deref(), Some("cursor_cycle"));
+            assert_eq!(error.class, GetErrorClass::Permanent);
+            assert!(last.next_cursor.is_none());
+            // A small page re-reads its native page; the walk never goes back to t2 after t3.
+            let fetched = recorded.fetched.borrow();
+            let last_t2 = fetched.iter().rposition(|token| token == "t2");
+            let first_t3 = fetched.iter().position(|token| token == "t3");
+            assert!(last_t2 < first_t3, "the cycle is not followed: {fetched:?}");
+        }
+
+        // A token that names itself.
+        let recorded = RecordedPages::new(
+            native_page(&["v1"], Some("t2")),
+            vec![("t2", Ok(native_page(&["v2"], Some("t2"))))],
+        );
+        let (pages, end) = walk(&recorded, Some(1), None).await;
+        assert_eq!(keys(&pages).len(), 2);
+        assert!(!end.complete && end.stop_reason == StopReason::Error);
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_keeps_what_was_read_and_its_class() {
+        let recorded = RecordedPages::new(
+            native_page(&["v1", "v2"], Some("t2")),
+            vec![("t2", Err(status_error(429, Some("17"))))],
+        );
+        let (pages, end) = walk(&recorded, None, None).await;
+        assert_eq!(keys(&pages).len(), 2);
+        assert!(!end.complete && end.stop_reason == StopReason::Error);
+        let error = pages[0].error.as_ref().unwrap();
+        assert_eq!(
+            (error.class, error.retry_after_s),
+            (GetErrorClass::RateLimited, Some(17))
+        );
+
+        assert_eq!(status_error(503, None).class, GetErrorClass::Transient);
+        assert_eq!(
+            status_error(503, None).retry_after_s,
+            None,
+            "none supplied, none invented"
+        );
+        assert_eq!(status_error(404, None).class, GetErrorClass::Permanent);
+        assert_eq!(
+            status_error(429, Some("Wed, 21 Oct 2026 07:28:00 GMT")).retry_after_s,
+            None,
+            "a date is not a number of seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cursor_stays_with_its_scope_and_holds_no_keys() {
+        let recorded = RecordedPages::five();
+        let first = one_call(&recorded, None, Some(1), None).await;
+        let cursor = first.next_cursor.clone().unwrap();
+        let other = ListRequest {
+            source: ListSource::Playlist,
+            scope: "playlist:PLother",
+            cursor: Some(&cursor),
+            page_size: Some(1),
+            limit: None,
+            published_after: None,
+        };
+        let refused = list_page(&recorded, &other).await.unwrap_err();
+        assert!(refused.to_string().contains("playlist:PLrecorded"));
+        let garbage = ListRequest {
+            cursor: Some("not-a-cursor"),
+            scope: SCOPE,
+            ..other
+        };
+        assert!(list_page(&recorded, &garbage).await.is_err());
+
+        let (pages, _) = walk(&RecordedPages::five(), Some(1), None).await;
+        for page in &pages {
+            if let Some(cursor) = &page.next_cursor {
+                let state = ListCursor::decode(cursor, SCOPE).unwrap();
+                let text = serde_json::to_string(&state).unwrap();
+                assert!(
+                    !text.contains("v1") && !text.contains("youtube:video"),
+                    "{text}"
+                );
+                assert!(state.h.len() <= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_total_cap_does_not_turn_a_playlist_into_a_feed() {
+        let mut input = ListVideosInput {
+            source: ListSource::Playlist,
+            channel: None,
+            playlist: Some("PLrecorded".into()),
+            limit: Some(3),
+            page_size: Some(2),
+            cursor: None,
+            published_after: None,
+            published_within_days: None,
+            output_format: OutputFormat::ItemV2,
+        };
+        assert_eq!(
+            item_v2::listing_kind(&input, ListSource::Playlist),
+            Listing::Full
+        );
+        input.published_within_days = Some(7);
+        assert_eq!(
+            item_v2::listing_kind(&input, ListSource::Playlist),
+            Listing::Feed
+        );
+    }
+
+    #[test]
+    fn gone_is_only_what_youtube_says_no_longer_exists() {
+        for (status, reason, code) in [
+            ("ERROR", "Video unavailable", "video_gone"),
+            ("ERROR", "This video is unavailable.", "video_gone"),
+            (
+                "ERROR",
+                "This video has been removed by the uploader",
+                "video_gone",
+            ),
+            (
+                "ERROR",
+                "This video is no longer available because the account was terminated",
+                "video_gone",
+            ),
+            ("LOGIN_REQUIRED", "This video is private", "video_private"),
+            (
+                "UNPLAYABLE",
+                "The uploader has not made this video available in your country",
+                "geo_blocked",
+            ),
+            (
+                "LOGIN_REQUIRED",
+                "Sign in to confirm your age",
+                "age_restricted",
+            ),
+            (
+                "UNPLAYABLE",
+                "This video is unavailable on this device",
+                "video_unavailable",
+            ),
+            (
+                "LIVE_STREAM_OFFLINE",
+                "This live event will begin in 2 hours",
+                "video_unplayable",
+            ),
+        ] {
+            let player = json!({"playabilityStatus": {"status": status, "reason": reason}});
+            assert_eq!(playability_problem(&player).unwrap().0, code, "{reason}");
+        }
+        assert!(playability_problem(&json!({"playabilityStatus": {"status": "OK"}})).is_none());
     }
 }

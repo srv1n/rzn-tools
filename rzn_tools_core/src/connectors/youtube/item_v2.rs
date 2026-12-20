@@ -2,13 +2,13 @@
 //! time range, and the chapter as the block's `path`.
 
 use super::{
-    parse_video_date, ListSource, ListVideosInput, ListVideosOutput, SearchResultItem,
-    TimedTextSegment, VideoChapter, YouTubeVideoDetails,
+    is_relative_time, parse_video_date, ListEnd, ListSource, ListVideosInput, ListVideosOutput,
+    SearchResultItem, TimedTextSegment, VideoChapter, YouTubeVideoDetails,
 };
-use crate::error::ConnectorError;
 use crate::item::{
-    shared_item_fields, At, Block, ChangeType, Description, FieldDescription, FieldType, Item,
-    ItemsPage, KindDescription, Listing, Party, Truncated,
+    shared_item_fields, At, Block, ChangeType, Description, FieldDescription, FieldType, GetError,
+    GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing, Party, StopReason,
+    Truncated,
 };
 use serde_json::json;
 
@@ -26,19 +26,80 @@ fn channel_party(name: &str, channel_id: Option<&str>) -> Party {
     party
 }
 
+/// A get's answer for a video YouTube will not play. Only `video_gone` (YouTube says the video
+/// no longer exists) answers `gone`. Everything else is a failure of this key: a private video, a
+/// regional block and an age gate are access, not deletion.
+pub(super) fn unplayable_answer(video_id: &str, code: &str, reason: &str) -> ItemsBatch {
+    let key = video_key(video_id);
+    let mut batch = ItemsBatch::default();
+    if code == "video_gone" {
+        batch.gone.push(key);
+        return batch;
+    }
+    let class = match code {
+        "ip_blocked" => GetErrorClass::RateLimited,
+        "video_unplayable" | "video_unavailable" => GetErrorClass::Transient,
+        _ => GetErrorClass::Permanent,
+    };
+    batch.failed.insert(
+        key,
+        GetError {
+            class,
+            retry_after_s: None,
+            code: Some(code.to_string()),
+            message: Some(reason.to_string()),
+        },
+    );
+    batch
+}
+
+/// A get's answer for a playable video: the item, or, when it has no captions to read yet, a
+/// failure of its key. Captions arrive late and can be switched on, so the video stays owed
+/// (`transient`); it is never `gone`.
+pub(super) fn video_answer(
+    video_id: &str,
+    info: &YouTubeVideoDetails,
+    transcript: Result<(&[TimedTextSegment], &str, bool), &str>,
+) -> Result<Item, ItemsBatch> {
+    let item = video_item(video_id, info, transcript);
+    let Some(truncated) = &item.truncated else {
+        return Ok(item);
+    };
+    let reason = truncated
+        .reason
+        .strip_prefix("transcript_unavailable:")
+        .unwrap_or(&truncated.reason);
+    let (class, code) = match reason {
+        "ip_blocked" => (GetErrorClass::RateLimited, "ip_blocked"),
+        "upstream_request_failed" => (GetErrorClass::Transient, "upstream_request_failed"),
+        _ => (GetErrorClass::Transient, "captions_unavailable"),
+    };
+    let mut batch = ItemsBatch::default();
+    batch.failed.insert(
+        item.key.clone(),
+        GetError {
+            class,
+            retry_after_s: None,
+            code: Some(code.to_string()),
+            message: Some(reason.to_string()),
+        },
+    );
+    Err(batch)
+}
+
 /// The full item for one video. `transcript` is the fetched caption track, or the reason it could
 /// not be fetched; without one the item says it is truncated, so an index does not take it.
 pub(super) fn video_item(
     video_id: &str,
     info: &YouTubeVideoDetails,
     transcript: Result<(&[TimedTextSegment], &str, bool), &str>,
-) -> Result<Item, ConnectorError> {
+) -> Item {
+    // The watch page gives a date; when it does not, the date stays absent.
     let published_at = info
         .publish_date
         .as_deref()
         .and_then(parse_video_date)
-        .or_else(|| info.upload_date.as_deref().and_then(parse_video_date))
-        .ok_or_else(|| ConnectorError::Other(format!("video {video_id} has no publish date")))?;
+        .or_else(|| info.upload_date.as_deref().and_then(parse_video_date));
     let channel = channel_party(&info.channel_name, Some(&info.channel_id));
     let mut item = Item::new(
         video_key(video_id),
@@ -48,7 +109,7 @@ pub(super) fn video_item(
     .public()
     .with_title(info.title.clone())
     .with_author(channel.clone())
-    .with_published_at(Some(published_at))
+    .with_published_at(published_at)
     .with_published_in(channel)
     .with_fields(json!({
         "description": info.description,
@@ -81,7 +142,7 @@ pub(super) fn video_item(
             });
         }
     }
-    Ok(item)
+    item
 }
 
 /// One block per caption segment, in order, each with its time range and the chapter it falls in.
@@ -120,8 +181,7 @@ fn chapter_at(chapters: &[VideoChapter], start_ms: u64) -> Option<&VideoChapter>
 
 /// YouTube's listings date a video with a label ("2 weeks ago"), which is not a time.
 fn is_relative_label(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains(" ago") || lower.trim() == "live"
+    is_relative_time(raw) || raw.trim().eq_ignore_ascii_case("live")
 }
 
 /// An exact date becomes `published_at`; a relative label is kept as a label with the time it
@@ -134,8 +194,12 @@ fn with_listed_date(item: Item, raw: Option<&str>, observed_at: &str) -> Item {
     }
 }
 
-/// A playlist or channel listing. It is `full` only when nothing narrowed it.
-pub(super) fn listing_page(input_listing: Listing, out: &ListVideosOutput) -> ItemsPage {
+/// One page of a playlist or channel listing, ended the way the walk ended.
+pub(super) fn listing_page(
+    input_listing: Listing,
+    out: &ListVideosOutput,
+    end: ListEnd,
+) -> ItemsPage {
     let observed_at = chrono::Utc::now().to_rfc3339();
     let items = out
         .entries
@@ -150,7 +214,11 @@ pub(super) fn listing_page(input_listing: Listing, out: &ListVideosOutput) -> It
                 .public()
                 .with_title(video.title.clone())
                 .with_fields(json!({ "playlist_title": video.playlist_title }));
-            item = with_listed_date(item, video.published_at.as_deref(), &observed_at);
+            let listed_date = video
+                .published_label
+                .as_deref()
+                .or(video.published_at.as_deref());
+            item = with_listed_date(item, listed_date, &observed_at);
             if let Some(name) = channel {
                 let party = channel_party(name, video.channel_id.as_deref());
                 item = item.with_author(party.clone()).with_published_in(party);
@@ -158,14 +226,21 @@ pub(super) fn listing_page(input_listing: Listing, out: &ListVideosOutput) -> It
             item
         })
         .collect();
-    ItemsPage::new(items, None, input_listing)
+    match end {
+        ListEnd::Continue(cursor) => ItemsPage::new(items, Some(cursor), input_listing),
+        ListEnd::Exhausted => ItemsPage::new(items, None, input_listing),
+        ListEnd::Limit => ItemsPage::stopped(items, input_listing, StopReason::Limit),
+        ListEnd::Challenge(_) => ItemsPage::stopped(items, input_listing, StopReason::Challenge),
+        ListEnd::Error(error) => ItemsPage::failed(items, input_listing, error),
+    }
 }
 
+/// A playlist or a channel's uploads is a `full` listing; a date filter makes it a `feed`.
+/// Neither a page size nor a total cap changes that: a capped walk is a partial `full` walk
+/// (stop_reason `limit`), not a feed.
 pub(super) fn listing_kind(input: &ListVideosInput, source: ListSource) -> Listing {
-    let narrowed = input.limit.is_some()
-        || input.published_after.is_some()
-        || input.published_within_days.is_some();
-    match (source, narrowed) {
+    let filtered = input.published_after.is_some() || input.published_within_days.is_some();
+    match (source, filtered) {
         (_, true) => Listing::Feed,
         (ListSource::Playlist | ListSource::Channel, false) => Listing::Full,
     }
@@ -287,7 +362,7 @@ mod tests {
     #[test]
     fn video_item_carries_chapters_and_time_ranges() {
         let segments = segments();
-        let item = video_item("vid1", &details(), Ok((&segments, "en", false))).unwrap();
+        let item = video_item("vid1", &details(), Ok((&segments, "en", false)));
         let value = serde_json::to_value(&item).unwrap();
         let checked = item_from_value(value.clone()).expect("valid full item");
         assert_eq!(checked.key, "youtube:video:vid1");
@@ -318,24 +393,92 @@ mod tests {
     // TAC-T-0001 A4, at the producer.
     #[test]
     fn a_listed_relative_date_stays_a_label() {
-        let base = || Item::new("youtube:video:v", "video", "https://www.youtube.com/watch?v=v");
+        let base = || {
+            Item::new(
+                "youtube:video:v",
+                "video",
+                "https://www.youtube.com/watch?v=v",
+            )
+        };
         let observed = "2026-12-20T09:00:00+00:00";
         let relative = with_listed_date(base(), Some("Streamed 2 weeks ago"), observed);
         assert_eq!(relative.published_at, None);
         assert_eq!(relative.fields["published_label"], "Streamed 2 weeks ago");
         assert_eq!(relative.fields["published_label_observed_at"], observed);
         let exact = with_listed_date(base(), Some("2026-01-02"), observed);
-        assert_eq!(exact.published_at.as_deref(), Some("2026-01-02T00:00:00+00:00"));
+        assert_eq!(
+            exact.published_at.as_deref(),
+            Some("2026-01-02T00:00:00+00:00")
+        );
         assert!(exact.fields.is_empty());
         let unknown = with_listed_date(base(), None, observed);
         assert!(unknown.published_at.is_none() && unknown.fields.is_empty());
     }
 
+    // TAC-T-0002 A4.
     #[test]
-    fn video_without_transcript_is_truncated_and_refused() {
-        let item = video_item("vid1", &details(), Err("transcripts_disabled")).unwrap();
-        assert!(item.truncated.is_some());
-        assert!(item.check().is_err());
+    fn unavailable_captions_remain_owed_rather_than_gone() {
+        use crate::item::get_answer_from_value;
+        for reason in [
+            "transcripts_disabled",
+            "empty_transcript",
+            "no_english_transcript",
+        ] {
+            let batch = video_answer("vid1", &details(), Err(reason)).unwrap_err();
+            let answer = get_answer_from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+            assert!(
+                answer.gone.is_empty(),
+                "{reason}: a video without captions is not gone"
+            );
+            assert!(
+                answer.items.is_empty(),
+                "{reason}: no bodiless item is delivered"
+            );
+            let failure = &answer.failed["youtube:video:vid1"];
+            assert_eq!(
+                failure.class,
+                GetErrorClass::Transient,
+                "{reason}: retried later"
+            );
+            assert_eq!(failure.code.as_deref(), Some("captions_unavailable"));
+            assert_eq!(failure.message.as_deref(), Some(reason));
+        }
+        // No caption segments at all is the same case.
+        let empty = video_answer("vid1", &details(), Ok((&[], "en", true))).unwrap_err();
+        assert_eq!(
+            empty.failed["youtube:video:vid1"].code.as_deref(),
+            Some("captions_unavailable")
+        );
+        // Once captions exist the same key answers the item.
+        let segments = segments();
+        let item = video_answer("vid1", &details(), Ok((&segments, "en", true))).unwrap();
+        assert_eq!(item.key, "youtube:video:vid1");
+
+        // Only YouTube saying the video no longer exists is gone.
+        let gone = unplayable_answer("vid1", "video_gone", "Video unavailable");
+        assert_eq!(gone.gone, vec!["youtube:video:vid1".to_string()]);
+        assert!(gone.failed.is_empty());
+        for (code, class) in [
+            ("video_private", GetErrorClass::Permanent),
+            ("geo_blocked", GetErrorClass::Permanent),
+            ("age_restricted", GetErrorClass::Permanent),
+            ("ip_blocked", GetErrorClass::RateLimited),
+            ("video_unplayable", GetErrorClass::Transient),
+        ] {
+            let batch = unplayable_answer("vid1", code, "reason");
+            assert!(batch.gone.is_empty(), "{code} is not a deletion");
+            assert_eq!(batch.failed["youtube:video:vid1"].class, class, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_video_without_a_date_keeps_it_absent() {
+        let mut info = details();
+        info.publish_date = None;
+        let segments = segments();
+        let item = video_item("vid1", &info, Ok((&segments, "en", false)));
+        assert_eq!(item.published_at, None);
+        item.check().expect("a full item needs no date");
     }
 
     #[test]

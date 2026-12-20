@@ -43,6 +43,41 @@ Every `rzn.items/v2` page says how it ended (backend `source-acquisition-standar
   `fields.published_label` with `fields.published_label_observed_at`; unknown stays absent.
 - MCP `structuredContent`, CLI JSON output and the library structs carry the same payload.
 
+### YouTube, Hacker News and RSS
+
+Each has a `describe` tool (`rzn.describe/v2`) whose `list_tool` and `get_tool` are callable with
+`output_format: item_v2`.
+
+- **YouTube** (`list`, `get`): a playlist or a channel's uploads is a `full` listing; a date
+  filter makes it a `feed`. `page_size` is videos per call and never a cap: a full page returns
+  `next_cursor`, passed back as `cursor`, until `stop_reason` is `exhausted`. `limit` caps the
+  whole walk and ends it `limit`. A repeated continuation token ends the walk `error`
+  (`cursor_cycle`), 500 native pages end it `limit`, a consent or bot wall ends it `challenge`, a
+  failed read ends it `error` with what was read. The cursor holds the scope, a position and
+  marks of the tokens followed, never keys, and is refused for another channel or playlist.
+  Listing entries keep YouTube's relative time as a label. `get` answers per key: the item;
+  `gone` only when YouTube says the video no longer exists; a typed failure otherwise. A video
+  with no captions yet fails `transient` `captions_unavailable` and stays owed. Private, regional
+  and age blocks are `permanent` failures, not deletions.
+- **Hacker News** (`list_threads`, `get_thread`): one kind, `thread`, key
+  `hackernews:item:<story id>`, listing `feed`. A listing entry carries the comment count as
+  `marker` (`comments:<n>`) and `counts.comments`. It is a change hint only: a changed count
+  means read again, an equal count never proves the text is unchanged. A new reply never changes
+  the key. Only the `top` feed ends `exhausted`; the other feeds and over-deep searches end
+  `limit`. `get_thread` answers `gone` only for a story the official API marks deleted or dead;
+  an ambiguous 404 is `transient` and an unknown id is `permanent` `not_found`.
+- **RSS** (`list_entries`, `get_entry`): one kind, `entry`, listing `feed`, change types created
+  and edited only. A feed cannot show removal: an entry that rolls off yields nothing, and
+  `get_entry` answers a rolled-off key as failed `not_in_feed_window`, never `gone`. Listing pages
+  carry whole items, so no second read is needed. Key: `rss:entry:<base64url GUID or Atom id>`,
+  else `rss:link:<base64url link>`, else `rss:hash:<hash of title, authors, published date>`;
+  never position, fetch time or feed order. `published_at` comes only from a real published
+  date. `marker` is the entry's own `updated` and is absent when the feed gives none (an RSS 2.0
+  channel `lastBuildDate` is ignored). The cursor is `{url, query, offset}`, never a list of ids.
+- A failed list call in `item_v2` mode is an `error` page: 429 is `rate_limited` with
+  `retry_after_s` from `Retry-After`, 408, 5xx and transport failures are `transient`, other
+  4xx are `permanent`.
+
 ## Kit connectors
 
 A source connector is a thin mapping on the connector kit (backend
