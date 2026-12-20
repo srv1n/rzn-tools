@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Fixture Blog</title>
+    <link>https://blog.example/</link>
+    <lastBuildDate>Tue, 15 Dec 2026 12:00:00 GMT</lastBuildDate>
+    <description>Two recorded windows of one feed. Window 1 is the older.</description>
+    <item>
+      <title>Third post</title>
+      <link>https://blog.example/third</link>
+      <guid isPermaLink="false">tag:blog.example,2026:third</guid>
+      <pubDate>Tue, 15 Dec 2026 09:00:00 GMT</pubDate>
+      <dc:date>2026-12-16T10:00:00Z</dc:date>
+      <description>Third summary</description>
+      <content:encoded><![CDATA[<p>Third body</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Second post</title>
+      <link>https://blog.example/second</link>
+      <guid isPermaLink="false">tag:blog.example,2026:second</guid>
+      <pubDate>Mon, 14 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Second summary</description>
+    </item>
+    <item>
+      <title>First post, no guid</title>
+      <link>https://blog.example/first</link>
+      <pubDate>Sun, 13 Dec 2026 09:00:00 GMT</pubDate>
+      <description>First summary</description>
+    </item>
+    <item>
+      <title>Zeroth post, no guid and no link</title>
+      <pubDate>Sat, 12 Dec 2026 09:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

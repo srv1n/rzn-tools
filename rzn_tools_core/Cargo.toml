@@ -105,7 +105,7 @@ server-connectors = [
 all-connectors = ["server-connectors", "telegram", "macos-automation", "macos-spotlight"]
 # Feature-to-dependency wiring per connector
 biorxiv = []
-rss = ["dep:feed-rs", "dep:scraper"]
+rss = ["dep:feed-rs", "dep:scraper", "dep:sha2"]
 weather = []
 polymarket = []
 kalshi = []

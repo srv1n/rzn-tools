@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Fixture Atom</title>
+  <id>urn:fixture:atom</id>
+  <updated>2026-12-18T00:00:00Z</updated>
+  <entry>
+    <title>With updated</title>
+    <id>urn:fixture:atom:1</id>
+    <link href="https://atom.example/1"/>
+    <updated>2026-12-17T08:00:00Z</updated>
+    <published>2026-12-10T08:00:00Z</published>
+    <summary>One</summary>
+  </entry>
+  <entry>
+    <title>Updated only, no published</title>
+    <id>urn:fixture:atom:2</id>
+    <link href="https://atom.example/2"/>
+    <updated>2026-12-11T08:00:00Z</updated>
+    <summary>Two</summary>
+  </entry>
+</feed>
