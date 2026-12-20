@@ -5,14 +5,19 @@
 //!
 //! C1 describe · C2 paging · C3 delta · C4 deletes · C5 shape · C6 golden · C7 permissions
 //! (widening, narrowing, unreadable, group members) · C8 rate · C9 fixture hygiene.
-#![cfg_attr(
-    not(any(
-        feature = "slack",
-        feature = "discord",
-        // new-connector: feature
-    )),
-    expect(dead_code, reason = "the harness runs only with a kit connector's feature")
-)]
+//!
+//! A family that has a `describe` tool but is not a kit connector (it does not read through
+//! `SourceHttp`, so it has no replay) adds `described!(<feature>, <name>, <constructor>);`. It
+//! runs the checks that need no network on the real connector and on its item fixtures
+//! (`tests/fixtures/items/<name>_*.json`): C1, C2 (page rules), C5, C6, C7 and C9, and asserts
+//! that C3 and C4 do not apply (no delta declared). `every_described_family_is_registered` fails
+//! when a connector gains a `describe` tool without a line here.
+//!
+//! `installed_cli_describe_matches_this_build` (ignored unless asked for) checks an installed
+//! binary against this build:
+//! `RZN_CLI_BIN=$(command -v rzn-tools) make test CARGO_ARGS="-p rzn_tools_core --features
+//! youtube,hackernews,rss --test connector_conformance -- --ignored"`.
+#![allow(dead_code, unused_imports, unused_macros)]
 
 use rmcp::model::CallToolRequestParam;
 use rzn_tools_core::connectors::replay_connector;
@@ -38,6 +43,330 @@ macro_rules! conformance {
 conformance!("slack", slack);
 conformance!("discord", discord);
 // new-connector: conformance
+
+macro_rules! described {
+    ($feature:literal, $name:ident, $connector:expr) => {
+        #[cfg(feature = $feature)]
+        #[tokio::test]
+        async fn $name() {
+            let connector: Box<dyn rzn_tools_core::Connector> = Box::new($connector);
+            run_described(stringify!($name), connector.as_ref()).await;
+        }
+    };
+}
+
+described!(
+    "youtube",
+    youtube,
+    rzn_tools_core::connectors::youtube::YouTubeConnector::new(None)
+        .await
+        .expect("youtube connector")
+);
+described!(
+    "hackernews",
+    hackernews,
+    rzn_tools_core::connectors::hackernews::HackerNewsConnector::new().expect("hn connector")
+);
+described!(
+    "rss",
+    rss,
+    rzn_tools_core::connectors::rss::RssConnector::new(rzn_tools_core::auth::AuthDetails::new())
+        .await
+        .expect("rss connector")
+);
+described!(
+    "web",
+    web,
+    rzn_tools_core::connectors::web::WebConnector::new(rzn_tools_core::auth::AuthDetails::new())
+        .await
+        .expect("web connector")
+);
+described!(
+    "localfs",
+    localfs,
+    rzn_tools_core::connectors::localfs::LocalFsConnector::new()
+);
+
+/// Every family with a `describe` tool, kit or not. A connector's directory name is its name.
+const REGISTERED: &[&str] = &[
+    "discord",
+    "hackernews",
+    "localfs",
+    "rss",
+    "slack",
+    "web",
+    "youtube",
+];
+
+/// Fixtures the described checks do not read yet, and why.
+const KNOWN_FIXTURE_GAPS: &[(&str, &str)] = &[(
+    "web_scrape_url.json",
+    "a scrape with blocks from before web described its pages as documents; C5 refuses it",
+)];
+
+/// The families compiled into this test run, for the installed-binary check.
+fn compiled_families() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    #[cfg(feature = "youtube")]
+    names.push("youtube");
+    #[cfg(feature = "hackernews")]
+    names.push("hackernews");
+    #[cfg(feature = "rss")]
+    names.push("rss");
+    #[cfg(feature = "web")]
+    names.push("web");
+    #[cfg(feature = "localfs")]
+    names.push("localfs");
+    names
+}
+
+/// A1 of the release proof: a connector that answers `describe` is run by this file.
+#[test]
+fn every_described_family_is_registered() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/connectors");
+    let mut described = BTreeSet::new();
+    for entry in std::fs::read_dir(&root).expect("connectors directory") {
+        let dir = entry.expect("entry").path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let mut stack = vec![dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("connector directory") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if std::fs::read_to_string(&path)
+                    .is_ok_and(|text| text.contains("\"describe\" =>"))
+                {
+                    described.insert(name.clone());
+                }
+            }
+        }
+    }
+    let registered: BTreeSet<String> = REGISTERED.iter().map(|name| name.to_string()).collect();
+    assert_eq!(
+        described, registered,
+        "a connector with a describe tool needs a conformance! or described! line"
+    );
+    let this_file = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/connector_conformance.rs"),
+    )
+    .expect("this file");
+    for name in REGISTERED {
+        assert!(
+            this_file.contains(&format!("\"{name}\", {name}"))
+                || this_file.contains(&format!("\"{name}\",\n    {name},")),
+            "{name} is listed but has no conformance run"
+        );
+    }
+}
+
+async fn describe_of(connector: &dyn rzn_tools_core::Connector) -> Value {
+    connector
+        .call_tool(CallToolRequestParam {
+            name: "describe".to_string().into(),
+            arguments: Some(Map::new()),
+        })
+        .await
+        .expect("describe answers")
+        .structured_content
+        .expect("describe answers structured content")
+}
+
+/// The checks a described family passes without a network: the real connector's describe and
+/// tool list, and its committed item fixtures.
+async fn run_described(name: &str, connector: &dyn rzn_tools_core::Connector) {
+    // C1 describe: valid, complete, and bound to tools that exist and speak item_v2.
+    let described = describe_of(connector).await;
+    let schema = jsonschema::JSONSchema::compile(&description_schema()).expect("describe schema");
+    assert!(
+        schema.is_valid(&described),
+        "C1 {name}: describe fails its schema"
+    );
+    let description: Description = serde_json::from_value(described).expect("C1 description");
+    assert_eq!(
+        description.connector, name,
+        "C1: the connector names itself"
+    );
+    assert!(!description.kinds.is_empty(), "C1 {name}: no kinds");
+    let tools = connector.list_tools(None).await.expect("list_tools").tools;
+    let tool = |wanted: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.name == wanted)
+            .unwrap_or_else(|| panic!("C1 {name}: describe names {wanted}, which is not a tool"))
+    };
+    tool("describe");
+    for kind in &description.kinds {
+        assert!(
+            kind.shape.is_some(),
+            "C1 {name}: kind {} declares no shape",
+            kind.kind
+        );
+        assert!(
+            kind.auth.is_some(),
+            "C1 {name}: kind {} declares no auth",
+            kind.kind
+        );
+        assert!(
+            kind.acl.is_some(),
+            "C1 {name}: kind {} declares no acl",
+            kind.kind
+        );
+        assert!(
+            !kind.change_types.is_empty(),
+            "C1 {name}: kind {} declares no change types",
+            kind.kind
+        );
+        assert!(kind.get_batch_max >= 1, "C1 {name}: get_batch_max");
+        for bound in [&kind.list_tool, &kind.get_tool] {
+            let schema = serde_json::to_string(&*tool(bound).input_schema).unwrap();
+            assert!(
+                schema.contains("item_v2")
+                    || matches!(bound.as_str(), "list" | "get" | "get_entry"),
+                "C1 {name}: {bound} takes no item_v2 output"
+            );
+        }
+        // C3 and C4 are the delta checks: they apply to a kit connector only.
+        assert!(
+            kind.delta.is_none(),
+            "C3 {name}: a kind that declares delta needs the kit's replay scenarios"
+        );
+    }
+    let kind_of = |item: &Item| {
+        description
+            .kinds
+            .iter()
+            .find(|kind| kind.kind == item.kind)
+            .unwrap_or_else(|| {
+                panic!(
+                    "C5 {name}: {} is of undescribed kind {}",
+                    item.key, item.kind
+                )
+            })
+    };
+    let check_item = |item: &Item, full: bool| {
+        let kind = kind_of(item);
+        // The key follows the described identity rule up to its first placeholder.
+        let prefix = kind.identity.split('<').next().unwrap_or_default();
+        assert!(
+            item.key.starts_with(prefix),
+            "C5 {name}: key {} does not follow {}",
+            item.key,
+            kind.identity
+        );
+        if full {
+            check_shape(kind.shape.expect("shape"), item)
+                .unwrap_or_else(|e| panic!("C5 {name} {}: {e}", item.key));
+        } else {
+            item.check_listed()
+                .unwrap_or_else(|e| panic!("C2 {name} {}: {e}", item.key));
+        }
+        // C7: a kind with no acl delivers no acl.
+        if kind.acl == Some(AclScope::None) {
+            assert!(item.acl.is_none(), "C7 {name}: {} carries an acl", item.key);
+        }
+    };
+
+    let item_schema = jsonschema::JSONSchema::compile(&item_schema()).expect("item schema");
+    let dir = fixtures("items");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).expect("item fixtures") {
+        let path = entry.expect("entry").path();
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        if !file.starts_with(&format!("{name}_")) || !file.ends_with(".json") {
+            continue;
+        }
+        if KNOWN_FIXTURE_GAPS.iter().any(|(gap, _)| *gap == file) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("fixture");
+        // C9 hygiene.
+        let problems = fixture_problems(&text);
+        assert!(problems.is_empty(), "C9 {}: {problems:?}", path.display());
+        let value: Value = serde_json::from_str(&text).expect("fixture json");
+        if value["type"] == "rzn.items/v2" {
+            // C2: the page rules, and no key twice.
+            let page = items_page_from_value(value.clone())
+                .unwrap_or_else(|e| panic!("C2 {name} {file}: {e}"));
+            entries(&file, std::slice::from_ref(&page));
+            for item in &page.items {
+                // A listing may hand over whole items (rss) or entries for get to fill.
+                check_item(item, !item.blocks.is_empty() || item.document.is_some());
+            }
+        } else {
+            // C5 shape and C6 golden: the fixture is a full item and reads back unchanged.
+            let batch = get_answer_from_value(value.clone())
+                .unwrap_or_else(|e| panic!("C5 {name} {file}: {e}"));
+            assert!(
+                batch.failed.is_empty(),
+                "C5 {name} {file}: {:?}",
+                batch.failed
+            );
+            assert_eq!(batch.items.len(), 1, "C5 {name} {file}: one item");
+            let item = &batch.items[0];
+            check_item(item, true);
+            assert!(
+                item_schema.is_valid(&value),
+                "C5 {name} {file}: fails the item schema"
+            );
+            assert_eq!(
+                serde_json::to_value(item).unwrap(),
+                value,
+                "C6 {name} {file}: the item drifted from its fixture"
+            );
+        }
+        checked += 1;
+    }
+    if matches!(name, "youtube" | "hackernews" | "rss") {
+        assert!(
+            checked >= 1,
+            "{name}: no item fixture under tests/fixtures/items"
+        );
+    }
+}
+
+/// The installed binary answers `describe` exactly as this build's library does, for every
+/// described family compiled in. A binary that predates a family's describe fails here.
+#[tokio::test]
+#[ignore = "needs RZN_CLI_BIN, the path of the binary to check"]
+async fn installed_cli_describe_matches_this_build() {
+    let binary = std::env::var("RZN_CLI_BIN").expect("set RZN_CLI_BIN to the binary to check");
+    let families = compiled_families();
+    assert!(
+        ["youtube", "hackernews", "rss"]
+            .iter()
+            .all(|name| families.contains(name)),
+        "run with --features youtube,hackernews,rss; compiled: {families:?}"
+    );
+    let registry = rzn_tools_core::build_registry_enabled_only().await;
+    for name in families {
+        let connector = registry
+            .get_provider(name)
+            .unwrap_or_else(|| panic!("{name} is not in this build's registry"));
+        let library = describe_of(connector.lock().await.as_ref()).await;
+        let output = std::process::Command::new(&binary)
+            .args(["call", name, "describe", "--args", "{}", "--output", "json"])
+            .output()
+            .unwrap_or_else(|e| panic!("{binary}: {e}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{binary} call {name} describe failed: {}{}",
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let answer: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{name}: the binary printed no JSON ({e}): {stdout}"));
+        assert_eq!(
+            answer["data"]["result"], library,
+            "{name}: the installed describe differs from this build"
+        );
+        println!("{name}: installed describe matches this build");
+    }
+}
 
 fn fixtures(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

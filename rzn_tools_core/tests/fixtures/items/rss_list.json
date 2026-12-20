@@ -7,17 +7,20 @@
       "kind": "entry",
       "url": "https://example.com/post/1",
       "title": "Example Feed Entry",
+      "author": {
+        "name": "example.com"
+      },
       "published_at": "2025-01-01T00:00:00Z",
       "published_in": {
         "name": "example.com"
       },
-      "blocks": [
-        {
-          "id": "rss:entry:ZW50cnkx:summary",
-          "kind": "summary",
-          "text": "Example summary."
-        }
-      ]
+      "audience": "public",
+      "document": {
+        "uri": "https://example.com/post/1",
+        "media_type": "text/html",
+        "sha256": "59416224afaecb0eabc2ad5b7bba6428593de727ffe68f64392785371dec834e",
+        "content_base64": "PHA+RXhhbXBsZSBzdW1tYXJ5LjwvcD4="
+      }
     }
   ],
   "next_cursor": null,

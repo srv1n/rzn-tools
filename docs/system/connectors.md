@@ -35,7 +35,7 @@ Every `rzn.items/v2` page says how it ended (backend `source-acquisition-standar
 - An `error` page carries `error`: `class` (`transient`, `rate_limited`, `permanent`),
   `retry_after_s` when the source supplied one, optional `code` and `message`.
 - `items_page_from_value` refuses a page with no `stop_reason` or a contradictory one. `Walk`
-  (`item/kit.rs`) follows a listing and ends it partial on a refused page, a repeated cursor (any
+  (`rzn_tools_core/src/item/kit.rs`) follows a listing and ends it partial on a refused page, a repeated cursor (any
   cycle length), a listing mode that changes, or its page bound. Only an `exhausted` `full`
   walk is complete.
 - Page size is not a total cap: a small page continues, a total cap ends with `limit`.
@@ -69,7 +69,8 @@ Each has a `describe` tool (`rzn.describe/v2`) whose `list_tool` and `get_tool` 
 - **RSS** (`list_entries`, `get_entry`): one kind, `entry`, listing `feed`, change types created
   and edited only. A feed cannot show removal: an entry that rolls off yields nothing, and
   `get_entry` answers a rolled-off key as failed `not_in_feed_window`, never `gone`. Listing pages
-  carry whole items, so no second read is needed. Key: `rss:entry:<base64url GUID or Atom id>`,
+  carry whole items (shape `document`: the entry body inline as `document.content_base64`, no
+  blocks), so no second read is needed. Key: `rss:entry:<base64url GUID or Atom id>`,
   else `rss:link:<base64url link>`, else `rss:hash:<hash of title, authors, published date>`;
   never position, fetch time or feed order. `published_at` comes only from a real published
   date. `marker` is the entry's own `updated` and is absent when the feed gives none (an RSS 2.0
@@ -94,6 +95,13 @@ A source connector is a thin mapping on the connector kit (backend
   scrubbed of tokens, emails and names; `tests/connector_conformance.rs` replays them and runs
   checks C1 to C9. `RZN_BLESS=1` rewrites the golden items.
 - `make new-connector NAME=<name> SHAPE=<shape> PROVIDER=<provider>` writes the scaffold.
+- A connector with a `describe` tool that is not a kit connector (YouTube, Hacker News, RSS, web,
+  localfs) has a `described!` line in the same file: C1, the page rules of C2, C5, C6, C7 and C9
+  run on the real connector and its item fixtures, with no network. A new `describe` tool without
+  a line fails `every_described_family_is_registered`.
+- To check an installed binary against a checkout:
+  `RZN_CLI_BIN=$(command -v rzn-tools) make test CARGO_ARGS="-p rzn_tools_core --features youtube,hackernews,rss --test connector_conformance -- --ignored"`.
+  It fails when the binary's `describe` differs from the build's for any family.
 
 ## Build sets
 

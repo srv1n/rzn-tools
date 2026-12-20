@@ -2,9 +2,9 @@ use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
 use crate::ingest::{self, OutputFormat};
 use crate::item::{
-    shared_item_fields, AuthHint, AuthKind, Block, ChangeType, Description, FieldDescription,
-    FieldType, GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing,
-    Party, Shape, StopReason,
+    shared_item_fields, AuthHint, AuthKind, ChangeType, Description, FieldDescription, FieldType,
+    GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing, Party, Shape,
+    StopReason,
 };
 use crate::utils::structured_result_with_text;
 use crate::{auth::AuthDetails, Connector};
@@ -239,7 +239,7 @@ fn rss_item_ref(entry: &feed_rs::model::Entry) -> String {
     format!("rss:hash:{hex}")
 }
 
-/// A whole item: the entry's content (or summary) inline as one block, so a listing needs no
+/// A whole item: the entry's content (or summary) inline as its document, so a listing needs no
 /// second read. `published_at` only from a real published date; the marker only from a real
 /// `updated` value. Neither is ever filled from the other or from the clock.
 fn rss_item_from_entry(entry: &feed_rs::model::Entry, feed_url: &str) -> Item {
@@ -281,17 +281,34 @@ fn rss_item_from_entry(entry: &feed_rs::model::Entry, feed_url: &str) -> Item {
             "summary": summary,
             "authors": entry.authors.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
         }));
-    if !content.trim().is_empty() {
-        item.blocks
-            .push(Block::new("content", "paragraph", content));
+    // The described shape is a document: the body rides inline as bytes for the file reader,
+    // never as blocks beside it. An entry with no body is still whole: its title is its text.
+    let (body, media_type) = if !content.trim().is_empty() {
+        (content, "text/html")
     } else if let Some(summary) = summary.filter(|s| !s.trim().is_empty()) {
-        item.blocks
-            .push(Block::new("summary", "paragraph", summary));
+        (summary, "text/html")
+    } else if !title.trim().is_empty() {
+        (title, "text/plain")
     } else {
-        // An entry with no body is still a whole item: its title is the text it has.
-        let text = if title.trim().is_empty() { url } else { title };
-        item.blocks.push(Block::new("title", "paragraph", text));
-    }
+        (url.clone(), "text/plain")
+    };
+    let sha256: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(body.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    item.document = Some(crate::item::DocumentRef {
+        uri: url,
+        media_type: media_type.to_string(),
+        sha256: Some(sha256),
+        content_base64: Some({
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(body.as_bytes())
+        }),
+        ..Default::default()
+    });
     item
 }
 
