@@ -9,7 +9,7 @@ Map: `docs/system/INDEX.md`. Search: `tusker docs find <terms>`. Commands and so
   `make test CARGO_ARGS="-p rzn_tools_core"`.
 - Start with the smallest check that covers the change; the full path (`make fmt-check`,
   `make clippy`, `make test`, `make doc`) is for releases and changes across core, CLI and MCP.
-- Before each push, run the tests on the Air and record the result: CI has no Apple Silicon job.
+- Before each release, run the tests on the Air and record the result: CI has no Apple Silicon job.
   Command and place: `docs/system/development.md`, "Apple Silicon".
 
 ## Standing rulings

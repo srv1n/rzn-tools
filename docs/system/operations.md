@@ -63,6 +63,9 @@ Before removal, inspect `which rzn-tools` and the active asset roots. A config-d
 
 The GitHub workflow builds CLI archives for Linux x64, Windows x64, macOS Intel, and macOS Apple Silicon. It also builds the workflow bundle and checksums.
 
+Before the tag, run the tests on Apple Silicon and record the result: see "Apple Silicon" in
+[Development](development.md). CI does not cover that chip.
+
 ```bash
 make release-dry-run VERSION=<version>
 make release VERSION=<version>

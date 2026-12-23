@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         # Intel, because GitHub often has no Apple Silicon Mac free; the Air covers that chip before
-        # each push (docs/system/development.md).
+        # each release (docs/system/development.md).
         os: [ubuntu-latest, "${{ inputs.mac_runner || 'macos-26-intel' }}"]
     steps:
       - uses: actions/checkout@v4

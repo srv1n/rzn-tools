@@ -42,16 +42,18 @@ jobs got no machine and all 9 `macos-26-intel` jobs did. GitHub calls it
 [a capacity problem with no end date](https://github.com/actions/runner-images/issues/15291), and its
 `macos-15` label has it too.
 
-**Required before each push.** Run the tests on the Air. This is the only Apple Silicon result.
+**Required before each release.** Run the tests on the Air, on the commit to be released. This is the
+only Apple Silicon result. Pushes do not wait for it: they need their ticket's checks, and CI runs in
+full on every push.
 
 ```bash
 make test CARGO_ARGS="--workspace --features server-full --no-fail-fast"
 ```
 
-- Record it in the ticket the push belongs to, as a row in its Verification table: the command, the
-  commit it ran on, and how many tests passed and failed. Name it when you ask for the push.
-- Commits after the tested one may change only docs and ticket files. A push with nothing else in it
-  names the last result for the same code.
+- Do not tag a release until it passes. Record it in the release's ticket, as a row in its
+  Verification table: the command, the commit it ran on, and how many tests passed and failed. Name it
+  when you ask for the release.
+- Commits between the tested one and the tag may change only the version, docs and ticket files.
 - Do not make the Air a GitHub runner. This repository is public, so a stranger's pull request could
   run code on it.
 
