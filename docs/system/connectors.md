@@ -52,13 +52,16 @@ Each has a `describe` tool (`rzn.describe/v2`) whose `list_tool` and `get_tool` 
   filter makes it a `feed`. `page_size` is videos per call and never a cap: a full page returns
   `next_cursor`, passed back as `cursor`, until `stop_reason` is `exhausted`. `limit` caps the
   whole walk and ends it `limit`. A repeated continuation token ends the walk `error`
-  (`cursor_cycle`), 500 native pages end it `limit`, a consent or bot wall ends it `challenge`, a
-  failed read ends it `error` with what was read. The cursor holds the scope, a position and
+  (`cursor_cycle`), 500 native pages end it `limit`, a sign-in, consent or bot-check page ends it
+  `challenge`, and a failed read ends it `error` with what was read (`youtube_data_unparsable`
+  for a page that asks for nothing and cannot be read). The cursor holds the scope, a position and
   marks of the tokens followed, never keys, and is refused for another channel or playlist.
   Listing entries keep YouTube's relative time as a label. `get` answers per key: the item;
   `gone` only when YouTube says the video no longer exists; a typed failure otherwise. A video
-  with no captions yet fails `transient` `captions_unavailable` and stays owed. Private, regional
-  and age blocks are `permanent` failures, not deletions.
+  with no captions yet fails `transient` `captions_unavailable` and stays owed. YouTube's "Sign in
+  to confirm you're not a bot" fails `rate_limited` `bot_check`, for the video or for its captions:
+  the check is on the address that asks, so the video stays owed and is read later. Private,
+  regional and age blocks are `permanent` failures, not deletions.
 - **Hacker News** (`list_threads`, `get_thread`): one kind, `thread`, key
   `hackernews:item:<story id>`, listing `feed`. A listing entry carries the comment count as
   `marker` (`comments:<n>`) and `counts.comments`. It is a change hint only: a changed count

@@ -653,7 +653,7 @@ pub struct YouTubeContent {
     /// When `transcript` is None and `chapters` is empty, this gives the
     /// agent a short machine-readable reason (e.g. "transcripts_disabled",
     /// "no_english_transcript", "age_restricted", "video_unavailable",
-    /// "ip_blocked"). Absent when a transcript was successfully fetched.
+    /// "ip_blocked", "bot_check"). Absent when a transcript was successfully fetched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_unavailable_reason: Option<String>,
 }
@@ -1205,16 +1205,17 @@ impl Connector for YouTubeConnector {
                 let want_item = input.output_format == OutputFormat::ItemV2;
                 let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
                 let watch_html = fetch_youtube_watch_html(&client, &video_id).await?;
-                let player = extract_player_response(&watch_html)?;
+                let player = extract_player_response(&watch_html);
                 if want_item {
                     // Per key: a video YouTube says is gone answers `gone`; one it will not
                     // play for another reason is a typed failure, never a deletion.
-                    if let Some((code, reason)) = playability_problem(&player) {
+                    if let Some((code, reason)) = watch_refusal(&watch_html, player.as_ref().ok()) {
                         return structured_result(&item_v2::unplayable_answer(
                             &video_id, code, &reason,
                         ));
                     }
                 }
+                let player = player?;
                 classify_player_response(&player, &video_id)?;
                 let mut video_info = parse_video_details(&player, &video_id)?;
                 if video_info.chapters.is_empty() {
@@ -1913,7 +1914,7 @@ pub(super) enum ListEnd {
     Exhausted,
     /// The caller's total cap or the connector's own page bound cut the walk short.
     Limit,
-    /// A consent or bot wall answered instead of the listing.
+    /// A sign-in, a consent page or a bot check answered instead of the listing.
     Challenge(String),
     Error(GetError),
 }
@@ -2048,12 +2049,50 @@ fn body_error(error: reqwest::Error) -> GetError {
     )
 }
 
-/// A consent page or a bot wall instead of the listing.
-fn is_challenge_page(html: &str) -> bool {
-    !html.contains("ytInitialData")
-        && (html.contains("consent.youtube.com")
-            || html.contains("google.com/sorry")
-            || html.contains("unusual traffic"))
+/// The code of a read YouTube refused with its bot check. The check is on the address that asks,
+/// not on the video, so the same video can be read later or from elsewhere.
+const BOT_CHECK: &str = "bot_check";
+
+/// YouTube's "Sign in to confirm you're not a bot", whichever way the apostrophe is written.
+fn is_bot_check(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("sign in to confirm") && lower.contains("not a bot")
+}
+
+/// Whether a page that holds no listing is a sign-in, a consent page or a bot check. `url` is
+/// where the redirects ended. Ask only once the listing could not be read: an ordinary page links
+/// to the sign-in and consent pages too.
+fn is_challenge_page(url: &Url, html: &str) -> bool {
+    matches!(
+        url.host_str(),
+        Some("accounts.google.com" | "consent.youtube.com")
+    ) || is_bot_check(html)
+        || (!html.contains("ytInitialData")
+            && (html.contains("consent.youtube.com")
+                || html.contains("google.com/sorry")
+                || html.contains("unusual traffic")))
+}
+
+/// A listing's first page, or why it is not one: YouTube asked for something first, or the page
+/// could not be read.
+fn read_list_page(
+    url: &Url,
+    html: &str,
+    source: ListSource,
+) -> Result<YouTubeListInitialPage, ListEnd> {
+    parse_youtube_list_initial_page(html, source).map_err(|error| {
+        if is_challenge_page(url, html) {
+            return ListEnd::Challenge(
+                "YouTube answered a sign-in, consent or bot-check page instead of the listing"
+                    .to_string(),
+            );
+        }
+        ListEnd::Error(list_error(
+            GetErrorClass::Permanent,
+            "youtube_data_unparsable",
+            error.to_string(),
+        ))
+    })
 }
 
 /// Where the list engine reads YouTube's pages from: the network, or a recording in tests.
@@ -2074,24 +2113,15 @@ struct LivePages<'a> {
 
 impl ListPages for LivePages<'_> {
     async fn initial(&self) -> Result<YouTubeListInitialPage, ListEnd> {
-        let html = checked_response(self.client.get(&self.url).send().await)
+        let response = checked_response(self.client.get(&self.url).send().await)
             .await
-            .map_err(ListEnd::Error)?
+            .map_err(ListEnd::Error)?;
+        let url = response.url().clone();
+        let html = response
             .text()
             .await
             .map_err(|error| ListEnd::Error(body_error(error)))?;
-        if is_challenge_page(&html) {
-            return Err(ListEnd::Challenge(
-                "YouTube answered a consent or bot-check page instead of the listing".to_string(),
-            ));
-        }
-        parse_youtube_list_initial_page(&html, self.source).map_err(|error| {
-            ListEnd::Error(list_error(
-                GetErrorClass::Permanent,
-                "youtube_data_unparsable",
-                error.to_string(),
-            ))
-        })
+        read_list_page(&url, &html, self.source)
     }
 
     async fn continuation(
@@ -3318,15 +3348,30 @@ fn extract_player_response(watch_html: &str) -> Result<Value, ConnectorError> {
         .iter()
         .find_map(|marker| extract_json_object_after_marker(watch_html, marker))
         .ok_or_else(|| {
-            ConnectorError::Other(
-                "youtube_data_unparsable: watch page did not contain player JSON".to_string(),
-            )
+            let code = if is_bot_check(watch_html) {
+                BOT_CHECK
+            } else {
+                "youtube_data_unparsable"
+            };
+            ConnectorError::Other(format!("{code}: watch page did not contain player JSON"))
         })?;
     serde_json::from_str(raw).map_err(|e| {
         ConnectorError::Other(format!(
             "youtube_data_unparsable: malformed player JSON: {e}"
         ))
     })
+}
+
+/// Why a watch page gives no video, as a code and a reason: what the player says, or a bot check
+/// in place of the whole page. `None` when the video plays, or the page cannot be read at all.
+fn watch_refusal(watch_html: &str, player: Option<&Value>) -> Option<(&'static str, String)> {
+    match player {
+        Some(player) => playability_problem(player),
+        None => is_bot_check(watch_html).then(|| {
+            let reason = "YouTube answered a bot check instead of the video page";
+            (BOT_CHECK, reason.to_string())
+        }),
+    }
 }
 
 /// Why YouTube will not play a video, as a code and its own wording; `None` when it plays.
@@ -3346,7 +3391,9 @@ fn playability_problem(player: &Value) -> Option<(&'static str, String)> {
         .and_then(Value::as_str)
         .unwrap_or("YouTube rejected playback");
     let lower = reason.to_ascii_lowercase();
-    let code = if lower.contains("age") {
+    let code = if is_bot_check(reason) {
+        BOT_CHECK
+    } else if lower.contains("age") {
         "age_restricted"
     } else if lower.contains("country") || lower.contains("region") || lower.contains("location") {
         "geo_blocked"
@@ -3528,7 +3575,10 @@ async fn fetch_transcript_with_fallback(
         Err(primary) => primary,
     };
     let android = match fetch_android_player(client, watch_html, video_id).await {
-        Ok(android) => fetch_transcript_from_player(client, &android).await,
+        Ok(android) => match playability_problem(&android) {
+            Some((BOT_CHECK, reason)) => Err((BOT_CHECK, reason)),
+            _ => fetch_transcript_from_player(client, &android).await,
+        },
         Err(error) => Err(("upstream_request_failed", error.to_string())),
     };
     match android {
@@ -3539,10 +3589,24 @@ async fn fetch_transcript_with_fallback(
                 Ok(transcript) => Ok(transcript),
                 Err(fallback) => {
                     tracing::warn!(error = %fallback, video_id, "Optional yt-dlp fallback failed");
-                    Err(primary)
+                    Err(caption_failure(primary, android))
                 }
             }
         }
+    }
+}
+
+/// The reason to give when no player's captions could be read: the watch page's, unless it only
+/// failed to load them and the Android player was refused by the bot check. A watch page that
+/// lists no captions has answered.
+fn caption_failure(
+    primary: (&'static str, String),
+    android: (&'static str, String),
+) -> (&'static str, String) {
+    if android.0 == BOT_CHECK && primary.0 != "transcripts_disabled" {
+        android
+    } else {
+        primary
     }
 }
 
@@ -5196,6 +5260,16 @@ mod tests {
                 "video_unavailable",
             ),
             (
+                "LOGIN_REQUIRED",
+                "Sign in to confirm you\u{2019}re not a bot",
+                "bot_check",
+            ),
+            (
+                "LOGIN_REQUIRED",
+                "Sign in to confirm you're not a bot. This helps protect our community.",
+                "bot_check",
+            ),
+            (
                 "LIVE_STREAM_OFFLINE",
                 "This live event will begin in 2 hours",
                 "video_unplayable",
@@ -5205,5 +5279,85 @@ mod tests {
             assert_eq!(playability_problem(&player).unwrap().0, code, "{reason}");
         }
         assert!(playability_problem(&json!({"playabilityStatus": {"status": "OK"}})).is_none());
+    }
+
+    #[test]
+    fn a_bot_check_is_not_an_unreadable_watch_page() {
+        let refused = r#"<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}};</script>"#;
+        let wall = "<html><h1>Sign in to confirm you&#39;re not a bot</h1></html>";
+        for html in [refused, wall] {
+            let player = extract_player_response(html);
+            let (code, reason) = watch_refusal(html, player.as_ref().ok()).unwrap();
+            assert_eq!(code, "bot_check");
+            let answer = item_v2::unplayable_answer("vid1", code, &reason);
+            assert!(answer.gone.is_empty());
+            let failure = &answer.failed["youtube:video:vid1"];
+            assert_eq!(failure.class, GetErrorClass::RateLimited);
+            assert_eq!(failure.code.as_deref(), Some("bot_check"));
+        }
+        // The raw answer names it too.
+        let raw = extract_player_response(wall).unwrap_err().to_string();
+        assert!(raw.contains("bot_check"), "{raw}");
+        let player = extract_player_response(refused).unwrap();
+        let raw = classify_player_response(&player, "vid1").unwrap_err();
+        assert!(raw.to_string().contains("bot_check"), "{raw}");
+
+        // A page that cannot be read and asks for nothing stays unreadable.
+        let broken = "<html></html>";
+        assert_eq!(watch_refusal(broken, None), None);
+        let raw = extract_player_response(broken).unwrap_err().to_string();
+        assert!(raw.contains("youtube_data_unparsable"), "{raw}");
+    }
+
+    #[test]
+    fn captions_refused_by_the_bot_check_say_so() {
+        let bot = || (BOT_CHECK, "Sign in to confirm you're not a bot".to_string());
+        let failed = ("upstream_request_failed", "empty body".to_string());
+        assert_eq!(caption_failure(failed.clone(), bot()).0, "bot_check");
+        assert_eq!(
+            caption_failure(failed.clone(), ("transcripts_disabled", String::new())),
+            failed
+        );
+        // The watch page played and lists no captions: that is the answer.
+        let none = ("transcripts_disabled", "no tracks".to_string());
+        assert_eq!(caption_failure(none.clone(), bot()), none);
+    }
+
+    #[test]
+    fn a_list_page_that_asks_for_a_sign_in_or_a_bot_check_is_a_challenge() {
+        let list = Url::parse("https://www.youtube.com/playlist?list=PLx&hl=en").unwrap();
+        let sign_in = Url::parse("https://accounts.google.com/v3/signin/identifier").unwrap();
+        let consent = Url::parse("https://consent.youtube.com/m?continue=x").unwrap();
+        let read = |url: &Url, html: &str| read_list_page(url, html, ListSource::Playlist);
+        for (url, html) in [
+            (&list, "<p>Sign in to confirm you\u{2019}re not a bot</p>"),
+            (
+                &list,
+                "<script>var ytInitialData = null;</script>Sign in to confirm you&#39;re not a bot",
+            ),
+            (&list, "<p>Our systems have detected unusual traffic</p>"),
+            (&sign_in, "<title>YouTube</title>"),
+            (&consent, "<title>Before you continue</title>"),
+        ] {
+            let end = read(url, html).unwrap_err();
+            assert!(matches!(end, ListEnd::Challenge(_)), "{url} {html}");
+            let out = serde_json::from_value(json!({"entries": [], "source": "playlist"})).unwrap();
+            let page = item_v2::listing_page(crate::item::Listing::Full, &out, end);
+            let page = serde_json::to_value(page).unwrap();
+            assert_eq!(page["stop_reason"], "challenge");
+            assert!(page["error"].is_null());
+        }
+
+        // A changed layout is unreadable, even on a page that links to the sign-in.
+        let changed = r#"<a href="https://accounts.google.com/ServiceLogin">Sign in</a><script>var ytInitialData = null;</script>"#;
+        match read(&list, changed).unwrap_err() {
+            ListEnd::Error(error) => {
+                assert_eq!(error.code.as_deref(), Some("youtube_data_unparsable"))
+            }
+            end => panic!("{end:?}"),
+        }
+        // A listing that can be read is one, whatever its titles say.
+        let titled = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k","INNERTUBE_CONTEXT":{"client":{"clientName":"WEB","clientVersion":"2"}}});</script><script>var ytInitialData = {"title":"Sign in to confirm you're not a bot, explained"};</script>"#;
+        assert!(read(&list, titled).is_ok());
     }
 }

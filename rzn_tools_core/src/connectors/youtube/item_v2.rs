@@ -28,7 +28,8 @@ fn channel_party(name: &str, channel_id: Option<&str>) -> Party {
 
 /// A get's answer for a video YouTube will not play. Only `video_gone` (YouTube says the video
 /// no longer exists) answers `gone`. Everything else is a failure of this key: a private video, a
-/// regional block and an age gate are access, not deletion.
+/// regional block and an age gate are access, not deletion. A blocked address and a bot check are
+/// `rate_limited`: they say nothing about the video, so it stays owed and spends no attempt.
 pub(super) fn unplayable_answer(video_id: &str, code: &str, reason: &str) -> ItemsBatch {
     let key = video_key(video_id);
     let mut batch = ItemsBatch::default();
@@ -37,7 +38,7 @@ pub(super) fn unplayable_answer(video_id: &str, code: &str, reason: &str) -> Ite
         return batch;
     }
     let class = match code {
-        "ip_blocked" => GetErrorClass::RateLimited,
+        "ip_blocked" | "bot_check" => GetErrorClass::RateLimited,
         "video_unplayable" | "video_unavailable" => GetErrorClass::Transient,
         _ => GetErrorClass::Permanent,
     };
@@ -71,6 +72,7 @@ pub(super) fn video_answer(
         .unwrap_or(&truncated.reason);
     let (class, code) = match reason {
         "ip_blocked" => (GetErrorClass::RateLimited, "ip_blocked"),
+        "bot_check" => (GetErrorClass::RateLimited, "bot_check"),
         "upstream_request_failed" => (GetErrorClass::Transient, "upstream_request_failed"),
         _ => (GetErrorClass::Transient, "captions_unavailable"),
     };
@@ -452,6 +454,11 @@ mod tests {
             empty.failed["youtube:video:vid1"].code.as_deref(),
             Some("captions_unavailable")
         );
+        // Captions refused by the bot check are owed under its name, not as missing captions.
+        let refused = video_answer("vid1", &details(), Err("bot_check")).unwrap_err();
+        let failure = &refused.failed["youtube:video:vid1"];
+        assert_eq!(failure.class, GetErrorClass::RateLimited);
+        assert_eq!(failure.code.as_deref(), Some("bot_check"));
         // Once captions exist the same key answers the item.
         let segments = segments();
         let item = video_answer("vid1", &details(), Ok((&segments, "en", true))).unwrap();
@@ -466,6 +473,7 @@ mod tests {
             ("geo_blocked", GetErrorClass::Permanent),
             ("age_restricted", GetErrorClass::Permanent),
             ("ip_blocked", GetErrorClass::RateLimited),
+            ("bot_check", GetErrorClass::RateLimited),
             ("video_unplayable", GetErrorClass::Transient),
         ] {
             let batch = unplayable_answer("vid1", code, "reason");
