@@ -75,6 +75,8 @@ google-people1 = { version = "5.0.5", optional = true }
 hyper = { version = "0.14.32", features = ["full"], optional = true }
 hyper-rustls = { version = "0.24.2", optional = true }
 dirs = { version = "5.0.1" }
+# The lock on auth.json; std's own needs Rust 1.89.
+fs4 = "1.1.1"
 
 [dev-dependencies]
 jsonschema = { version = "0.18", default-features = false }

@@ -1,6 +1,7 @@
 use crate::auth::AuthDetails;
 use std::{
     collections::HashMap,
+    io::{ErrorKind, Write},
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
@@ -11,6 +12,9 @@ pub enum StoreError {
     Unavailable(String),
     #[error("persist error: {0}")]
     Persist(String),
+    /// The file is there but holds no readable store. Nothing is written over it.
+    #[error("{path} cannot be read ({reason}); it was left as it is: repair it, or move it away to start again")]
+    Unreadable { path: String, reason: String },
 }
 
 pub trait AuthStore: Send + Sync {
@@ -79,6 +83,11 @@ impl AuthStore for MemoryAuthStore {
 
 /// A simple file-backed JSON store at `~/.config/rzn-tools/auth.json` (Unix)
 /// or `%APPDATA%/rzn-tools/auth.json` (Windows).
+///
+/// One file holds every connector's credentials, so a save holds an exclusive lock on
+/// `auth.json.lock` while it reads, changes and replaces the file, and replaces it by rename: no
+/// reader sees half a file, and no overlapping save drops another's key. A file that cannot be
+/// read fails the save. A load has no place for that failure, so it logs it and finds nothing.
 pub struct FileAuthStore {
     path: std::path::PathBuf,
 }
@@ -170,12 +179,7 @@ impl FileAuthStore {
 
     /// Remove credentials for a specific provider
     pub fn remove(&self, provider: &str) -> Result<bool, StoreError> {
-        let mut map = self.read_map();
-        let existed = map.remove(provider).is_some();
-        if existed {
-            self.write_map(&map)?;
-        }
-        Ok(existed)
+        self.update(|map| map.remove(provider).is_some())
     }
 
     /// List all configured providers
@@ -183,39 +187,102 @@ impl FileAuthStore {
         self.read_map().keys().cloned().collect()
     }
 
-    fn read_map(&self) -> std::collections::HashMap<String, AuthDetails> {
+    /// Every stored key. A file that cannot be read is logged and answers none.
+    fn read_map(&self) -> HashMap<String, AuthDetails> {
         if let Some(store) = invocation_auth() {
             return store.lock().map(|map| map.clone()).unwrap_or_default();
         }
+        self.read_file().unwrap_or_else(|error| {
+            tracing::error!(%error, "stored credentials were not loaded");
+            HashMap::new()
+        })
+    }
+
+    /// The file's keys: none when there is no file, an error when it cannot be read.
+    fn read_file(&self) -> Result<HashMap<String, AuthDetails>, StoreError> {
+        let unreadable = |reason: String| StoreError::Unreadable {
+            path: self.config_path(),
+            reason,
+        };
         match std::fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => std::collections::HashMap::new(),
+            // The parser's own text can quote the file, which holds secrets; its position cannot.
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                unreadable(format!(
+                    "not a valid store at line {} column {}",
+                    e.line(),
+                    e.column()
+                ))
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(unreadable(error.to_string())),
         }
     }
-    fn write_map(
+
+    /// Changes the stored keys under the lock, and writes them when `change` answers `true`.
+    fn update(
         &self,
-        map: &std::collections::HashMap<String, AuthDetails>,
-    ) -> Result<(), StoreError> {
+        change: impl FnOnce(&mut HashMap<String, AuthDetails>) -> bool,
+    ) -> Result<bool, StoreError> {
         if let Some(store) = invocation_auth() {
-            *store
+            let mut map = store
                 .lock()
-                .map_err(|e| StoreError::Persist(format!("lock poisoned: {}", e)))? = map.clone();
-            return Ok(());
+                .map_err(|e| StoreError::Persist(format!("lock poisoned: {e}")))?;
+            return Ok(change(&mut map));
         }
-        let s = serde_json::to_string_pretty(map)
-            .map_err(|e| StoreError::Persist(format!("serde: {}", e)))?;
-        std::fs::write(&self.path, &s).map_err(|e| StoreError::Persist(e.to_string()))?;
-
-        // Set restrictive permissions on Unix (owner read/write only)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.path, perms)
-                .map_err(|e| StoreError::Persist(format!("chmod: {}", e)))?;
+        let lock_path = self.beside(".lock");
+        let failed = |what: &str, e: std::io::Error| StoreError::Persist(format!("{what}: {e}"));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| failed("open lock", e))?;
+        // Held until `lock` is dropped; the system drops it for a process that dies.
+        fs4::FileExt::lock(&lock).map_err(|e| failed("lock", e))?;
+        let mut map = self.read_file()?;
+        let changed = change(&mut map);
+        if changed {
+            self.replace_file(&map)?;
         }
+        Ok(changed)
+    }
 
-        Ok(())
+    /// Writes a new file beside the old one and renames it over it. Call it under the lock.
+    fn replace_file(&self, map: &HashMap<String, AuthDetails>) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(map)
+            .map_err(|e| StoreError::Persist(format!("serde: {e}")))?;
+        let temp = self.beside(".tmp");
+        let write = || -> std::io::Result<()> {
+            // One left by a writer that died, perhaps with other permissions.
+            match std::fs::remove_file(&temp) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // Restrictive permissions on Unix (owner read/write only)
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            // A linked auth.json stays a link: the file it names is replaced.
+            let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+            std::fs::rename(&temp, target)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            StoreError::Persist(e.to_string())
+        })
+    }
+
+    /// The path of a file in the same directory, named after the store's own.
+    fn beside(&self, suffix: &str) -> PathBuf {
+        let file = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let mut name = file.into_os_string();
+        name.push(suffix);
+        name.into()
     }
 }
 
@@ -226,15 +293,47 @@ impl AuthStore for FileAuthStore {
     }
 
     fn save(&self, provider: &str, auth: &AuthDetails) -> Result<(), StoreError> {
-        let mut map = self.read_map();
-        map.insert(provider.to_string(), auth.clone());
-        self.write_map(&map)
+        self.update(|map| {
+            map.insert(provider.to_string(), auth.clone());
+            true
+        })
+        .map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory of the test's own, removed with it.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let name = format!("rzn-auth-store-{}-{n}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self) -> FileAuthStore {
+            FileAuthStore {
+                path: self.0.join("auth.json"),
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn token(value: &str) -> AuthDetails {
+        AuthDetails::from_iter([("token".to_string(), value.to_string())])
+    }
 
     #[test]
     fn profile_key_roundtrip() {
@@ -255,15 +354,8 @@ mod tests {
 
     #[test]
     fn resolves_default_profile() {
-        let store = FileAuthStore {
-            path: std::env::temp_dir().join(format!(
-                "rzn_tools_auth_store_test_{}.json",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            )),
-        };
+        let dir = Dir::new();
+        let store = dir.store();
 
         let auth = AuthDetails::from_iter([("token".to_string(), "x".to_string())]);
         store.save("reddit", &auth).unwrap();
@@ -272,7 +364,78 @@ mod tests {
             store.resolve_profile_for_provider("reddit").as_deref(),
             Some("default")
         );
+    }
 
-        let _ = std::fs::remove_file(&store.path);
+    #[test]
+    fn overlapping_saves_keep_every_key() {
+        let dir = Dir::new();
+        std::thread::scope(|scope| {
+            for name in ["one", "two"] {
+                let store = dir.store();
+                scope.spawn(move || {
+                    for n in 0..100 {
+                        store.save(name, &token(&n.to_string())).unwrap();
+                        // A reader never sees half a file.
+                        assert!(store.read_file().unwrap().contains_key(name));
+                    }
+                });
+            }
+        });
+        for name in ["one", "two"] {
+            assert_eq!(dir.store().load(name), Some(token("99")), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        let dir = Dir::new();
+        let store = dir.store();
+        for broken in [
+            "",
+            "{\"reddit\": {\"token\": \"s3cret",
+            "[]",
+            "{\"reddit\": \"s3cret\"}",
+        ] {
+            std::fs::write(&store.path, broken).unwrap();
+            let error = store.save("slack", &token("x")).unwrap_err();
+            assert!(matches!(error, StoreError::Unreadable { .. }), "{error}");
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+            assert!(store.remove("reddit").is_err());
+            assert!(store.load("reddit").is_none());
+            assert_eq!(std::fs::read_to_string(&store.path).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_store_and_a_save_creates_it() {
+        let dir = Dir::new();
+        let store = dir.store();
+        assert!(store.list_providers().is_empty());
+        assert!(!store.remove("reddit").unwrap());
+        assert!(!store.path.exists());
+        // Left by a writer that died before its rename.
+        std::fs::write(store.beside(".tmp"), "half").unwrap();
+        store.save("reddit", &token("x")).unwrap();
+        assert_eq!(store.load("reddit"), Some(token("x")));
+        assert!(!store.beside(".tmp").exists());
+        assert!(store.remove("reddit").unwrap());
+        assert!(store.list_providers().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_file_is_private_and_a_link_to_it_stays_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        let store = dir.store();
+        let real = dir.0.join("real.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &store.path).unwrap();
+        store.save("reddit", &token("x")).unwrap();
+        assert!(std::fs::symlink_metadata(&store.path).unwrap().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("reddit"));
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

@@ -17,7 +17,7 @@ Treat each connector as a direct path to its source. A tool can read private dat
 
 ## Credentials
 
-`rzn-tools setup` stores connector fields in `auth.json` under the operating system config directory. Unix systems set file mode `0600`.
+`rzn-tools setup` stores connector fields in `auth.json` under the operating system config directory. Unix systems set file mode `0600`. A save locks `auth.json.lock` and replaces the file whole, so two processes can save at once. If `auth.json` cannot be read, a save fails and leaves it as it is: repair it, or move it away to start again.
 
 The file is plain JSON. It is not encrypted.
 
