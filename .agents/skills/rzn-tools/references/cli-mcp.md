@@ -108,6 +108,6 @@ Before release or broad CLI/MCP changes:
 ```bash
 make fmt
 make clippy CARGO_ARGS="--all-targets --all-features -- -D warnings"
-make test CARGO_ARGS="--workspace"
+make test CARGO_ARGS="--workspace --features server-full"
 RUSTDOCFLAGS="-D warnings" make doc CARGO_ARGS="--workspace"
 ```

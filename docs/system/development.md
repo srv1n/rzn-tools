@@ -23,7 +23,7 @@ make build CARGO_ARGS="-p rzn_tools_cli"
 make build-release CARGO_ARGS="-p rzn_tools_cli --features server-full"
 make run CARGO_ARGS="-p rzn_tools_cli -- list"
 make check CARGO_ARGS="--workspace"
-make test CARGO_ARGS="--workspace"
+make test CARGO_ARGS="--workspace --features server-full"
 make fmt
 make fmt-check
 make clippy CARGO_ARGS="--all-targets --all-features -- -D warnings"

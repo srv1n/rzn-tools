@@ -55,7 +55,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
-      - run: make test CARGO_ARGS="--workspace"
+      # Every portable connector, so no connector's tests are left out of the build.
+      - run: make test CARGO_ARGS="--workspace --features server-full --no-fail-fast"
+        env:
+          # Each test binary links every connector; line tables keep them small and backtraces readable.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
   test-minimal:
     name: Test (minimal features)

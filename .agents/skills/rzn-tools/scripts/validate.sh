@@ -15,7 +15,7 @@ case "$mode" in
   full)
     make fmt-check
     make clippy CARGO_ARGS="--all-targets --all-features -- -D warnings"
-    make test CARGO_ARGS="--workspace"
+    make test CARGO_ARGS="--workspace --features server-full"
     RUSTDOCFLAGS="-D warnings" make doc CARGO_ARGS="--workspace"
     ;;
   release-cli)

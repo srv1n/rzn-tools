@@ -9,7 +9,7 @@ Use Make targets for all Rust compilation and tests. Do not run Cargo build, che
 ```bash
 make fmt
 make clippy CARGO_ARGS="--all-targets --all-features -- -D warnings"
-make test CARGO_ARGS="--workspace"
+make test CARGO_ARGS="--workspace --features server-full"
 RUSTDOCFLAGS="-D warnings" make doc CARGO_ARGS="--workspace"
 ```
 
