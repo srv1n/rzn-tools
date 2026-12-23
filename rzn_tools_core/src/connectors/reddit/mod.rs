@@ -1085,7 +1085,7 @@ impl Connector for RedditConnector {
 
                 if output_format == OutputFormat::ItemV2 {
                     return structured_result(&item_v2::thread_item(
-                        &post,
+                        post,
                         &comments,
                         comment_limit as usize,
                     ));

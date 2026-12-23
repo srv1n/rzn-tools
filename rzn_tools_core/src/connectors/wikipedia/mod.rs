@@ -510,19 +510,15 @@ fn wiki_item_with_content(
         content.to_string(),
     ));
 
-    let item = {
-        let mut item = Item::new(
-            item_ref,
-            "article".to_string(),
-            wiki_canonical_url(title, language),
-        )
-        .public();
-        item.title = Some(title.to_string());
-        item.published_in = Some(Party::named("Wikipedia").with_id("wikipedia.org"));
-        item.blocks = blocks;
-        item
-    };
-
+    let mut item = Item::new(
+        item_ref,
+        "article".to_string(),
+        wiki_canonical_url(title, language),
+    )
+    .public();
+    item.title = Some(title.to_string());
+    item.published_in = Some(Party::named("Wikipedia").with_id("wikipedia.org"));
+    item.blocks = blocks;
     item
 }
 

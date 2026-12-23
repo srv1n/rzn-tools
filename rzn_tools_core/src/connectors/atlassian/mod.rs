@@ -124,9 +124,9 @@ impl AtlassianConnector {
         const MAX_RETRIES: usize = 4;
         let mut delay_ms = 700u64;
         for attempt in 0..=MAX_RETRIES {
-            let resp = build(&*self.client)
+            let resp = build(&self.client)
                 .try_clone()
-                .unwrap_or_else(|| build(&*self.client))
+                .unwrap_or_else(|| build(&self.client))
                 .send()
                 .await;
             match resp {

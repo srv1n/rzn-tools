@@ -442,7 +442,7 @@ pub(super) fn day_message(message: &Value) -> bool {
         && !is_broadcast(message)
         && !is_thread_root(message)
         && !is_tombstone(message)
-        && text_of(message, "thread_ts").is_none_or(|t| Some(t) == ts(message))
+        && text_of(message, "thread_ts").map_or(true, |t| Some(t) == ts(message))
 }
 
 /// Orders two `ts` values numerically.

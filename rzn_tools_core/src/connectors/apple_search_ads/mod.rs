@@ -321,7 +321,7 @@ impl AppleSearchAdsConnector {
             })?;
             let (token_type, access_token) = self.ensure_access_token().await?;
 
-            let resp = build(&*self.http, &token_type, &access_token, &org_id)
+            let resp = build(&self.http, &token_type, &access_token, &org_id)
                 .send()
                 .await;
             match resp {

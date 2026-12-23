@@ -357,7 +357,7 @@ pub(super) fn archive_change_ms(thread: &Value) -> Option<i64> {
 
 /// A message that belongs to its day: conversation that is not the start of a thread.
 pub(super) fn day_message(message: &Value) -> bool {
-    is_message(message) && message.get("thread").is_none_or(Value::is_null)
+    is_message(message) && message.get("thread").map_or(true, Value::is_null)
 }
 
 /// The latest change a message makes, in Unix microseconds: its edit, else its creation.

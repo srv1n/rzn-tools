@@ -849,7 +849,7 @@ fn summarize_display_item(value: &JsonValue) -> Option<String> {
         });
 
     let mut lines = vec![
-        format!("Fetched item successfully."),
+        "Fetched item successfully.".to_string(),
         format!("Title: {}", title),
     ];
     if let Some(url) = url {

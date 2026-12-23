@@ -580,7 +580,7 @@ fn check_shape(shape: Shape, item: &Item) -> Result<(), String> {
             if item
                 .document
                 .as_ref()
-                .is_none_or(|d| d.media_type.is_empty())
+                .map_or(true, |d| d.media_type.is_empty())
             {
                 return Err("a document has no media type".into());
             }
@@ -834,7 +834,7 @@ async fn run(name: &str) {
     assert!(
         after.values().chain(full.values()).all(|item| item
             .audience
-            .is_none_or(|a| a != rzn_tools_core::item::Audience::Public)),
+            .map_or(true, |a| a != rzn_tools_core::item::Audience::Public)),
         "C7: a source never makes an item public"
     );
 

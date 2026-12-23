@@ -164,10 +164,8 @@ fn parse_usize_arg(value: &Value) -> Option<usize> {
 }
 
 fn resolve_hn_id(args: &serde_json::Map<String, Value>) -> Result<i64, ConnectorError> {
-    for key in ["id"] {
-        if let Some(id) = args.get(key).and_then(parse_i64_arg) {
-            return Ok(id);
-        }
+    if let Some(id) = args.get("id").and_then(parse_i64_arg) {
+        return Ok(id);
     }
     if let Some(item_ref) = args.get("item_ref").and_then(|v| v.as_str()) {
         if let Some((_kind, id)) = ingest::parse_item_ref_for_connector(item_ref, "hackernews") {

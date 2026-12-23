@@ -345,7 +345,7 @@ impl AppStoreConnectConnector {
         let mut delay_ms = 700u64;
         for attempt in 0..=MAX_RETRIES {
             let token = self.jwt_token()?;
-            let mut req = build(&*self.client, token);
+            let mut req = build(&self.client, token);
             if let Some(accept_value) = accept {
                 req = req.header(ACCEPT, accept_value);
             }
