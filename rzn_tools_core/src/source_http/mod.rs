@@ -56,6 +56,20 @@ pub struct Answer {
     pub retry_after: Option<u64>,
 }
 
+/// A request that gave no value: the typed failure, and the number the provider's own error body
+/// gives as its `code`. A 404 without one may come from anything on the way to the provider.
+#[derive(Debug)]
+pub struct Refused {
+    pub error: GetError,
+    pub code: Option<i64>,
+}
+
+impl From<GetError> for Refused {
+    fn from(error: GetError) -> Self {
+        Self { error, code: None }
+    }
+}
+
 impl SourceHttp {
     /// A live client paced at `rate` (one request per `60 / requests_per_minute` s per
     /// credential; the web gap when no rate is declared).
@@ -106,6 +120,18 @@ impl SourceHttp {
         query: &[(&str, String)],
         token: Option<&str>,
     ) -> Result<Value, GetError> {
+        self.ask_json(url, query, token)
+            .await
+            .map_err(|refused| refused.error)
+    }
+
+    /// [`Self::get_json`], with the provider's own error code beside a failure.
+    pub async fn ask_json(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Value, Refused> {
         let mut honoured = false;
         loop {
             let answer = self.send(url, query, token).await?;
@@ -117,6 +143,7 @@ impl SourceHttp {
                             None,
                             format!("{url}: not JSON: {e}"),
                         )
+                        .into()
                     })
                 }
                 429 => match answer.retry_after {
@@ -132,10 +159,17 @@ impl SourceHttp {
                             retry_after_s: Some(after.unwrap_or(60)),
                             code: Some("rate_limited".into()),
                             message: Some(format!("{url} answered 429")),
-                        })
+                        }
+                        .into())
                     }
                 },
-                status => return Err(status_error(url, status)),
+                status => {
+                    let body = serde_json::from_slice::<Value>(&answer.body).ok();
+                    return Err(Refused {
+                        error: status_error(url, status),
+                        code: body.and_then(|b| b.get("code").and_then(Value::as_i64)),
+                    });
+                }
             }
         }
     }
@@ -261,6 +295,27 @@ pub fn is_gone(error: &GetError) -> bool {
     error.code.as_deref() == Some(GONE)
 }
 
+/// The list an answer must hold, by the name to give when it does not. A success without it is not
+/// an empty list: read as one, it would delete all that the list should have named.
+pub fn listed<'v>(list: Option<&'v Value>, name: &str) -> Result<&'v [Value], GetError> {
+    list.and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            let message = format!("the answer holds no list of {name}");
+            failure(GetErrorClass::Transient, Some("malformed_answer"), message)
+        })
+}
+
+/// A read that hit its page bound, or lost its way to the next page, before it found anything of
+/// the item. That is no proof that nothing is there.
+pub fn cut_short(key: &str) -> GetError {
+    failure(
+        GetErrorClass::Permanent,
+        Some("read_cut_short"),
+        format!("{key}: not every page could be read, and those that were hold none of it"),
+    )
+}
+
 /// The page that ends a listing on a provider failure, with what this call read before it:
 /// `auth` for a refused credential, else `error` with the typed failure.
 pub fn failed_page(items: Vec<Item>, listing: Listing, error: GetError) -> ItemsPage {
@@ -332,6 +387,29 @@ mod tests {
             status,
             retry_after,
             body,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_the_providers_own_code() {
+        for (body, code) in [
+            (
+                json!({"message": "Unknown Channel", "code": 10003}),
+                Some(10003),
+            ),
+            (json!({"code": "10003"}), None),
+            (json!({}), None),
+        ] {
+            let http = SourceHttp::replay(recording(vec![exchange(404, None, body)]));
+            let refused = http.ask_json("https://api.example.com/x", &[], None).await;
+            let refused = refused.unwrap_err();
+            assert!(is_gone(&refused.error));
+            assert_eq!(refused.code, code);
+        }
+        assert!(listed(Some(&json!([])), "x").is_ok_and(<[Value]>::is_empty));
+        for list in [None, Some(&Value::Null), Some(&json!({}))] {
+            let error = listed(list, "x").unwrap_err();
+            assert_eq!(error.class, GetErrorClass::Transient);
         }
     }
 

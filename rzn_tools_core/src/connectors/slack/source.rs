@@ -5,7 +5,8 @@
 //! `conversations.history` from `oldest = since - 7 days`, cut to UTC midnight, so a thread
 //! whose root is in that window and got a new reply, and every day in it, is listed again; the
 //! walk drops unchanged markers. A reply to an older thread is caught by the next full listing.
-//! A `message_deleted` in history is reported in `removed`.
+//! A `message_deleted` in history is reported in `removed` once its message is seen to be gone: a
+//! deleted root that has replies leaves its thread in place.
 //!
 //! Absence: Slack does not say which channels the app was removed from, so a listing of all its
 //! channels is a `feed`. One that names its `channels` is `full`. A channel that could not be read
@@ -14,7 +15,9 @@
 
 use super::item_v2::{self, Channel};
 use crate::item::{GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, Listing, PageMode};
-use crate::source_http::{failed_page, failure, is_gone, SourceHttp, Unread, AUTH_FAILED, GONE};
+use crate::source_http::{
+    cut_short, failed_page, failure, is_gone, listed, SourceHttp, Unread, AUTH_FAILED, GONE,
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -121,6 +124,14 @@ fn hidden(channel: &str) -> GetError {
     )
 }
 
+/// How far back a free workspace shows its messages (https://slack.com/help/articles/27204752526611).
+const FREE_PLAN_S: i64 = 90 * DAY_S;
+
+/// More messages, but no cursor to read them with.
+fn lost_way(value: &Value) -> bool {
+    value.get("has_more").and_then(Value::as_bool) == Some(true) && next_cursor(value).is_none()
+}
+
 /// `is_limited`: "there are messages before the current result set, but they are beyond the
 /// message limit" (https://docs.slack.dev/reference/methods/conversations.history).
 fn is_limited(value: &Value) -> bool {
@@ -130,8 +141,8 @@ fn is_limited(value: &Value) -> bool {
 /// Every page of one read of messages.
 struct Messages {
     all: Vec<Value>,
-    /// The read stopped at `MAX_PAGES`.
-    truncated: bool,
+    /// Why the read stopped before the last page, when it did.
+    cut: Option<String>,
     /// The plan hides messages older than these.
     limited: bool,
 }
@@ -143,14 +154,6 @@ fn next_cursor(value: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_string)
-}
-
-fn list_of<'v>(value: &'v Value, key: &str) -> &'v [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
 }
 
 /// A Unix time as a Slack `ts`.
@@ -236,7 +239,7 @@ impl Source<'_> {
             }
             let value = self.call("conversations.list", &query).await?;
             channels.extend(
-                list_of(&value, "channels")
+                listed(value.get("channels"), "channels")?
                     .iter()
                     .filter(|c| {
                         c.get("is_member").and_then(Value::as_bool) == Some(true)
@@ -366,7 +369,7 @@ impl Source<'_> {
                     cursor.unread.add(&channel.id, error);
                     // Nothing more of this channel; its half-read day is not listed.
                     cursor.open = None;
-                    json!({})
+                    json!({"messages": []})
                 }
                 Err(error) => {
                     let mut page = failed_page(items, listing, error);
@@ -377,10 +380,34 @@ impl Source<'_> {
             if is_limited(&value) {
                 cursor.unread.add(&channel.id, hidden(&channel.id));
             }
+            if lost_way(&value) {
+                let message = format!("{}: more messages, but no cursor for them", channel.id);
+                cursor.unread.add(
+                    &channel.id,
+                    failure(GetErrorClass::Permanent, Some("no_next_page"), message),
+                );
+            }
+            let messages = match listed(value.get("messages"), "messages") {
+                Ok(messages) => messages,
+                Err(error) => {
+                    let mut page = failed_page(items, listing, error);
+                    page.mode = mode;
+                    return Ok(page);
+                }
+            };
             let team = cursor.team.clone();
-            for message in list_of(&value, "messages") {
+            for message in messages {
                 if let Some(deleted) = item_v2::deleted_ts(message) {
-                    removed.push(item_v2::thread_key(&team, &channel.id, &deleted));
+                    // Absence says it in a full listing. In a delta the key needs proof; without
+                    // it the next delta, which looks back over this one, asks again.
+                    if mode.is_some() {
+                        match self.thread_is_deleted(&channel, &deleted).await {
+                            Ok(()) => {
+                                removed.push(item_v2::thread_key(&team, &channel.id, &deleted))
+                            }
+                            Err(error) => tracing::info!(%error, "a deletion is not proven"),
+                        }
+                    }
                 } else if item_v2::is_thread_root(message) {
                     items.extend(item_v2::thread_entry(&team, &channel, message));
                 } else if item_v2::day_message(message) {
@@ -453,7 +480,7 @@ impl Source<'_> {
     ) -> Result<Messages, GetError> {
         let mut read = Messages {
             all: Vec::new(),
-            truncated: false,
+            cut: None,
             limited: false,
         };
         let mut cursor: Option<String> = None;
@@ -464,19 +491,22 @@ impl Source<'_> {
                 page_query.push(("cursor", c.clone()));
             }
             let value = self.call(method, &page_query).await?;
-            read.all.extend(list_of(&value, "messages").iter().cloned());
+            read.all
+                .extend_from_slice(listed(value.get("messages"), "messages")?);
             read.limited |= is_limited(&value);
             cursor = next_cursor(&value);
             if cursor.is_none() {
+                read.cut = lost_way(&value).then(|| "no cursor for the next page".into());
                 return Ok(read);
             }
         }
-        read.truncated = true;
+        read.cut = Some(format!("more than {MAX_PAGES} pages"));
         Ok(read)
     }
 
-    /// Whether a thread Slack did not find is deleted: `Ok` when the app can read the channel's
-    /// history at that place and the root is not there.
+    /// Whether a thread Slack did not find, or named as deleted, is gone: `Ok` when the app can
+    /// read the channel's history at that place and the root is not there. A deleted root with
+    /// replies is still there, as a tombstone.
     async fn thread_is_deleted(&self, channel: &Channel, root_ts: &str) -> Result<(), GetError> {
         let query = [
             ("channel", channel.id.clone()),
@@ -488,7 +518,7 @@ impl Source<'_> {
         if is_limited(&value) {
             return Err(hidden(&channel.id));
         }
-        if list_of(&value, "messages")
+        if listed(value.get("messages"), "messages")?
             .iter()
             .any(|m| item_v2::ts(m).as_deref() == Some(root_ts))
         {
@@ -546,16 +576,25 @@ impl Source<'_> {
                 ("inclusive", "true".to_string()),
             ];
             let read = self.messages("conversations.history", query).await?;
-            let item = item_v2::day_item(&team, channel, rest, &read.all);
-            if item.is_none() && read.limited {
+            // A free workspace hides the day its line passes through message by message. What is
+            // left of it would replace the longer day read before.
+            if read.limited && (start as f64) < self.http.now_unix() - FREE_PLAN_S as f64 {
                 return Err(hidden(&channel.id));
             }
-            (item, read)
+            (item_v2::day_item(&team, channel, rest, &read.all), read)
         };
+        if item.is_none() {
+            if read.limited {
+                return Err(hidden(&channel.id));
+            }
+            if read.cut.is_some() {
+                return Err(cut_short(key));
+            }
+        }
         Ok(item.map(|mut item| {
-            if read.truncated {
+            if let Some(reason) = read.cut {
                 item.truncated = Some(crate::item::Truncated {
-                    reason: format!("more than {MAX_PAGES} pages"),
+                    reason,
                     returned_blocks: read.all.len() as u64,
                     total_blocks_hint: None,
                 });
@@ -622,7 +661,7 @@ impl Source<'_> {
                 }
                 let value = self.call("conversations.members", &query).await?;
                 members.extend(
-                    list_of(&value, "members")
+                    listed(value.get("members"), "members")?
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_string),
@@ -950,6 +989,8 @@ mod tests {
         };
         let empty = || json!({"ok": true, "messages": []});
         let hidden = || json!({"ok": true, "messages": [], "is_limited": true});
+        let no_list = || json!({"ok": true});
+        let no_way_on = || json!({"ok": true, "messages": [], "has_more": true});
 
         // Access lost: the channel itself is not there, or refuses to be read.
         for exchanges in [
@@ -968,6 +1009,10 @@ mod tests {
             ],
             // The plan hides it.
             vec![c1(), no_thread(), at_root(hidden()), day(hidden())],
+            // A success that holds no list is not an empty list.
+            vec![c1(), no_thread(), at_root(no_list()), day(no_list())],
+            // There is more, and no way to it.
+            vec![c1(), no_thread(), at_root(no_list()), day(no_way_on())],
         ] {
             let batch = get(&http(exchanges), &[THREAD, C1_DAY]).await;
             assert_eq!(
@@ -982,6 +1027,107 @@ mod tests {
         let deleted = http(vec![c1(), no_thread(), at_root(empty()), day(empty())]);
         let batch = get(&deleted, &[THREAD, C1_DAY]).await;
         assert_eq!(batch.gone, [THREAD, C1_DAY]);
+    }
+
+    #[tokio::test]
+    async fn a_delta_names_only_the_deletions_it_has_seen() {
+        const KEPT: &str = "1764650000.000100";
+        const GONE_ROOT: &str = "1764650100.000100";
+        const HIDDEN: &str = "1764650200.000100";
+        let deleted = |ts: &str| json!({"type": "message", "subtype": "message_deleted", "ts": "1764690000.000100", "deleted_ts": ts});
+        // A deleted root with replies stays, as a tombstone its replies hang from.
+        let tombstone = json!({"type": "message", "subtype": "tombstone", "ts": KEPT, "thread_ts": KEPT,
+            "reply_count": 2, "latest_reply": "1764660000.000100", "text": "This message was deleted."});
+        let events = json!({"ok": true, "messages": [
+            deleted(KEPT), deleted(GONE_ROOT), deleted(HIDDEN), tombstone.clone()]});
+        let at = |ts: &str, body: Value| {
+            let query = json!({"channel": "C1", "latest": ts, "inclusive": "true", "limit": "1"});
+            ex("conversations.history", query, 200, body)
+        };
+        let mut delta = history("C1", events.clone());
+        delta
+            .query
+            .insert("oldest".into(), "1764028800.000000".into());
+        let http = http(vec![
+            auth(),
+            channels(&[("C1", true, false)]),
+            delta,
+            history("C1", events),
+            at(KEPT, json!({"ok": true, "messages": [tombstone.clone()]})),
+            at(GONE_ROOT, json!({"ok": true, "messages": [tombstone]})),
+            at(
+                HIDDEN,
+                json!({"ok": true, "messages": [], "is_limited": true}),
+            ),
+        ]);
+        let (end, keys, page) = walk(&http, json!({"since": "1764690000"})).await;
+        assert_eq!(end.stop_reason, StopReason::Exhausted);
+        assert_eq!(keys, [format!("slack:T1:C1:thread:{KEPT}")]);
+        assert_eq!(page.removed, [format!("slack:T1:C1:thread:{GONE_ROOT}")]);
+
+        // A full walk names no removed key: a page that did would be refused.
+        let (end, keys, page) = walk(&http, json!({"channels": ["C1"]})).await;
+        assert!(end.complete && page.removed.is_empty());
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_its_list_never_ends_a_listing_complete() {
+        let named = json!({"channels": ["C1"]});
+        let one = || channels(&[("C1", true, false)]);
+        let mut no_channels = one();
+        no_channels.body = json!({"ok": true});
+        for exchanges in [
+            vec![auth(), no_channels],
+            vec![auth(), one(), history("C1", json!({"ok": true}))],
+        ] {
+            let (end, _, page) = walk(&http(exchanges), named.clone()).await;
+            assert_eq!((end.stop_reason, end.complete), (StopReason::Error, false));
+            let error = page.error.unwrap();
+            assert_eq!(code(&error), Some("malformed_answer"));
+            assert_eq!(error.class, GetErrorClass::Transient);
+        }
+
+        let mut more = one_message();
+        more["has_more"] = json!(true);
+        let list = channels(&[("C1", true, false), ("C2", true, false)]);
+        let http = http(vec![
+            auth(),
+            list,
+            history("C1", more),
+            history("C2", one_message()),
+        ]);
+        let (end, keys, page) = walk(&http, json!({"channels": ["C1", "C2"]})).await;
+        assert_eq!((end.stop_reason, end.complete), (StopReason::Limit, false));
+        assert_eq!((keys.len(), page.state), (2, None));
+    }
+
+    #[tokio::test]
+    async fn a_day_the_free_plan_is_hiding_does_not_replace_the_whole_one() {
+        // 90 days before NOW is 2025-09-03T18:26:40Z.
+        let read = |start: i64, limited: bool| {
+            let query = json!({"channel": "C1", "oldest": format!("{start}.000000"),
+                "latest": format!("{}.999999", start + DAY_S - 1), "inclusive": "true", "limit": "200"});
+            let ts = format!("{}.000100", start + 80_000);
+            let body = json!({"ok": true, "is_limited": limited, "messages": [
+                {"type": "message", "ts": ts, "user": "U1", "text": "the last of the day"}]});
+            ex("conversations.history", query, 200, body)
+        };
+        let info = json!({"ok": true, "channel": {"id": "C1", "name": "c1", "is_private": false}});
+        let info = ex("conversations.info", json!({"channel": "C1"}), 200, info);
+        let (cut, whole) = ("slack:T1:C1:day:2025-09-03", "slack:T1:C1:day:2025-09-04");
+        let free = http(vec![
+            info.clone(),
+            read(1_756_857_600, true),
+            read(1_756_944_000, true),
+        ]);
+        let batch = get(&free, &[cut, whole]).await;
+        assert_eq!(code(&batch.failed[cut]), Some("history_hidden"));
+        assert_eq!((batch.items.len(), batch.gone.len()), (1, 0));
+        assert_eq!(batch.items[0].key, whole);
+
+        let paid = http(vec![info, read(1_756_857_600, false)]);
+        assert_eq!(get(&paid, &[cut]).await.items.len(), 1);
     }
 
     #[test]
