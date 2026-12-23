@@ -191,11 +191,19 @@ fn the_scaffold_finds_its_places() {
     assert!(markers >= 3, "found only {markers} markers in the script");
 }
 
-/// C1: every kind says how long its listing marker may be trusted.
-fn check_recheck(name: &str, kind: &KindDescription) {
+/// C1: every kind says how long its listing marker may be trusted, and one with deltas how long
+/// they may be trusted alone.
+fn check_intervals(name: &str, kind: &KindDescription) {
     assert!(
         kind.recheck_interval_s.is_some_and(|seconds| seconds > 0),
         "C1 {name}: kind {} declares no recheck interval",
+        kind.kind
+    );
+    assert!(
+        !kind
+            .delta
+            .is_some_and(|delta| delta.full_list_interval_s.unwrap_or(0) == 0),
+        "C1 {name}: kind {} declares deltas but no full-list interval",
         kind.kind
     );
 }
@@ -258,7 +266,7 @@ async fn run_described(name: &str, connector: &dyn rzn_tools_core::Connector) {
             kind.kind
         );
         assert!(kind.get_batch_max >= 1, "C1 {name}: get_batch_max");
-        check_recheck(name, kind);
+        check_intervals(name, kind);
         for bound in [&kind.list_tool, &kind.get_tool] {
             let schema = serde_json::to_string(&*tool(bound).input_schema).unwrap();
             assert!(
@@ -649,7 +657,7 @@ async fn run(name: &str) {
             "C1: kind {} declares no change types",
             kind.kind
         );
-        check_recheck(name, kind);
+        check_intervals(name, kind);
         kinds.insert(kind.kind.clone(), (shape, acl));
     }
 

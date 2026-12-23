@@ -16,6 +16,8 @@ Use this when a connector feeds an index, or when reviewing `output_format=item_
 - A `describe` tool returns `rzn.describe/v2`: per item kind, the identity rule, listing type, scopes,
   list and get tools, every field with `of` (item or passage), `type`, `list`, `changes`, and
   `recheck_interval_s`: how long an unchanged marker may be trusted before the item is read again.
+  A kind with `delta` also gives `delta.full_list_interval_s`: how long deltas may run alone before a
+  full listing.
 
 ## Rules
 

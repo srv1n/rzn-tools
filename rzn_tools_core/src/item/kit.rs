@@ -49,6 +49,12 @@ pub struct AuthHint {
 pub struct DeltaHint {
     /// Delta pages name removed keys (`removed`).
     pub deletes: bool,
+    /// Seconds a source may go on deltas alone; then it is due a listing without `since`, which
+    /// finds what no delta shows. Kinds that share a list tool are due at the shortest. The
+    /// platform picks the moment; absent means the platform's default. The listing itself says
+    /// whether a missing key was deleted (`full`, ended `exhausted`) or only not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_list_interval_s: Option<u64>,
 }
 
 /// The pace the source allows, per connection.

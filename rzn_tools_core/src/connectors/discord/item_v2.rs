@@ -700,8 +700,13 @@ fn kind(kind: &str, identity: &str, recheck_interval_s: u64) -> KindDescription 
             scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
         }),
         // Discord reports no deletions: a deleted message changes its item's marker, and a
-        // deleted thread or empty day answers `gone` or is absent from a full listing.
-        delta: Some(DeltaHint { deletes: false }),
+        // deleted thread or empty day answers `gone` or is absent from a full listing. That and
+        // the older history of a channel the bot just gained are what a delta (7 days back)
+        // misses. A call per 100 messages at 300 a minute: a million messages take 33 minutes.
+        delta: Some(DeltaHint {
+            deletes: false,
+            full_list_interval_s: Some(7 * DAY_S),
+        }),
         recheck_interval_s: Some(recheck_interval_s),
         rate: Some(RATE),
         acl: Some(AclScope::Container),

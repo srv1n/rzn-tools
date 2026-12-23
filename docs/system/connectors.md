@@ -100,12 +100,29 @@ short where the marker misses edits and long where it shows them:
 The other connectors have no `describe`, so they have no interval. Conformance C1 fails a described
 kind without one.
 
+### Full-list intervals
+
+A delta shows only recent changes. A kind that declares `delta` therefore gives it a
+`full_list_interval_s`: the longest a source should go on deltas alone before a listing without
+`since`. The index picks the moment; kinds that share a list tool are due at the shortest value, and
+a missing field means the index's default.
+
+| Connector | Interval | What a delta misses, and the cost of a full listing |
+| --- | --- | --- |
+| `slack` | 7 days | A reply to a thread more than 7 days old, an emptied day, and the older history of a channel the app just joined. One request per 200 messages at 50 a minute: a million messages take 100 minutes of the quota. |
+| `discord` | 7 days | A deleted thread, an emptied day, and the older history of a channel the bot just gained. One request per 100 messages at 300 a minute: a million messages take 33 minutes. |
+
+The other described connectors have no delta: every listing starts from the beginning. The listing
+still decides what an absence means: see [what Slack and Discord prove](#what-slack-and-discord-prove).
+Conformance C1 fails a delta kind without the interval.
+
 ## Kit connectors
 
 A source connector is a thin mapping on the connector kit (backend
 `docs/plans/source-network/connector-kit-spec.md`):
 
-- `describe` declares per kind `shape`, `auth`, `delta`, `recheck_interval_s`, `rate` and `acl`; a list page may carry
+- `describe` declares per kind `shape`, `auth`, `delta` (`deletes`, `full_list_interval_s`),
+  `recheck_interval_s`, `rate` and `acl`; a list page may carry
   `mode: delta`, `removed` and, on its last page, `state`; an item may carry `acl` (the source's
   own users and groups, or `unreadable`). All optional (`rzn_tools_core/src/item/kit.rs`).
 - Every request goes through `SourceHttp` (`rzn_tools_core/src/source_http/`): paced per host and

@@ -480,7 +480,13 @@ fn kind(kind: &str, identity: &str, recheck_interval_s: u64) -> KindDescription 
             provider: Some("slack".into()),
             scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
         }),
-        delta: Some(DeltaHint { deletes: true }),
+        // A delta looks 7 days back. A reply to an older thread, an emptied day and the older
+        // history of a channel the app just joined show only in a full listing: a call per 200
+        // messages at 50 a minute, so a million messages take 100 minutes of the quota.
+        delta: Some(DeltaHint {
+            deletes: true,
+            full_list_interval_s: Some(7 * DAY_S),
+        }),
         recheck_interval_s: Some(recheck_interval_s),
         rate: Some(RATE),
         acl: Some(AclScope::Container),

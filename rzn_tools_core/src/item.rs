@@ -27,7 +27,8 @@ pub const ITEM_V2_TYPE: &str = "rzn.item/v2";
 pub const ITEMS_V2_TYPE: &str = "rzn.items/v2";
 pub const DESCRIBE_V2_TYPE: &str = "rzn.describe/v2";
 
-/// One day, the unit of [`KindDescription::recheck_interval_s`].
+/// One day, the unit of [`KindDescription::recheck_interval_s`] and
+/// [`DeltaHint::full_list_interval_s`].
 pub const DAY_S: u64 = 86_400;
 
 /// Facts the source knows about an item or a block. A value is a string, number, boolean, date
@@ -1236,7 +1237,10 @@ mod tests {
                 fields: vec![FieldDescription::item("views", FieldType::Number).count()],
                 shape: None,
                 auth: None,
-                delta: None,
+                delta: Some(DeltaHint {
+                    deletes: false,
+                    full_list_interval_s: Some(7 * DAY_S),
+                }),
                 recheck_interval_s: Some(30 * DAY_S),
                 rate: None,
                 acl: None,
@@ -1244,6 +1248,10 @@ mod tests {
         );
         let value = serde_json::to_value(&description).unwrap();
         assert_eq!(value["kinds"][0]["recheck_interval_s"], 2_592_000);
+        assert_eq!(
+            value["kinds"][0]["delta"],
+            json!({"deletes": false, "full_list_interval_s": 604_800})
+        );
         assert_eq!(
             value["kinds"][0]["fields"][0],
             json!({"name": "views", "of": "item", "type": "number", "list": false, "changes": true})
@@ -1257,14 +1265,22 @@ mod tests {
             description
         );
         // A describe written before change types were declared reads as all three, and one
-        // without a recheck interval leaves it to the platform.
+        // without a recheck or full-list interval leaves it to the platform.
         let mut older = serde_json::to_value(&description).unwrap();
+        older["kinds"][0]["delta"] = json!({"deletes": true});
         for field in ["change_types", "recheck_interval_s"] {
             older["kinds"][0].as_object_mut().unwrap().remove(field);
         }
         let older: Description = serde_json::from_value(older).unwrap();
         assert_eq!(older.kinds[0].change_types, ChangeType::all());
         assert_eq!(older.kinds[0].recheck_interval_s, None);
+        assert_eq!(
+            older.kinds[0].delta,
+            Some(DeltaHint {
+                deletes: true,
+                full_list_interval_s: None
+            })
+        );
         assert_eq!(older.kinds[0].get_batch_max, 1);
     }
 
