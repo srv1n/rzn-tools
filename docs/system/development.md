@@ -32,6 +32,59 @@ RUSTDOCFLAGS="-D warnings" make doc CARGO_ARGS="--workspace"
 
 Run the smallest check that covers your change. Run the complete checks before a release.
 
+## Apple Silicon
+
+CI has no Apple Silicon job. Its macOS tests run on an Intel Mac, and it builds the
+`aarch64-apple-darwin` CLI there without running it.
+
+**Why.** GitHub often has no Apple Silicon Mac free. On 22 and 23 December 2026, 11 of 18 `macos-26`
+jobs got no machine and all 9 `macos-26-intel` jobs did. GitHub calls it
+[a capacity problem with no end date](https://github.com/actions/runner-images/issues/15291), and its
+`macos-15` label has it too.
+
+**Required before each push.** Run the tests on the Air. This is the only Apple Silicon result.
+
+```bash
+make test CARGO_ARGS="--workspace --features server-full --no-fail-fast"
+```
+
+- Record it in the ticket the push belongs to, as a row in its Verification table: the command, the
+  commit it ran on, and how many tests passed and failed. Name it when you ask for the push.
+- Commits after the tested one may change only docs and ticket files. A push with nothing else in it
+  names the last result for the same code.
+- Do not make the Air a GitHub runner. This repository is public, so a stranger's pull request could
+  run code on it.
+
+**Move back when GitHub's capacity recovers.** Check both:
+
+1. The issue above says that it is fixed.
+2. Five runs on five different days each get a machine for `Test (macos-26)`:
+
+   ```bash
+   gh workflow run ci.yml --ref main -f mac_runner=macos-26
+   gh run list --workflow ci.yml --event workflow_dispatch
+   ```
+
+Then set the test job and the `aarch64-apple-darwin` build in `.github/workflows/ci.yml` to
+`macos-26`, and delete this section's required step.
+
+## When a CI job gets no Mac
+
+The job ends `cancelled` after about 15 to 30 minutes, with no steps, and the run reads as failed. Its
+note says "The job was not acquired by Runner of type hosted". Nothing in the commit causes it. Intel
+jobs rarely have it. The release workflow still builds `aarch64-apple-darwin` on `macos-26`, so a
+release can.
+
+1. Read the other jobs. A cancelled job does not hide a failure in them.
+2. Rerun only the cancelled job. This works for 30 days and can take more than one try.
+
+   ```bash
+   gh run view <run-id> --json jobs --jq '.jobs[] | select(.conclusion == "cancelled") | [.databaseId, .name] | @tsv'
+   gh run rerun <run-id> --job <job-id>
+   ```
+
+3. If it is cancelled again, report the job as not run, and give the Air result as an Air result.
+
 ## Source map
 
 | Path | Purpose |
