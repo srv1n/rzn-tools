@@ -19,7 +19,7 @@
 
 use super::item_v2::{self, Channel, Guild, Key};
 use crate::item::{GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, Listing, PageMode};
-use crate::source_http::{failed_page, failure, is_gone, SourceHttp, Unread};
+use crate::source_http::{cut_short, failed_page, failure, is_gone, listed, SourceHttp, Unread};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -152,6 +152,10 @@ fn bad_key(key: &str) -> GetError {
     )
 }
 
+/// Discord's codes for an unknown channel (a thread is one), server and message
+/// (https://docs.discord.com/developers/topics/opcodes-and-status-codes).
+const UNKNOWN: [i64; 3] = [10003, 10004, 10008];
+
 /// `GetError.code` of a read whose texts Discord blanked.
 const CONTENT_HIDDEN: &str = "message_content_hidden";
 
@@ -169,9 +173,17 @@ impl Source<'_> {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<Value, GetError> {
-        self.http
-            .get_json(&format!("{API}{path}"), query, self.token)
-            .await
+        let answer = self
+            .http
+            .ask_json(&format!("{API}{path}"), query, self.token)
+            .await;
+        // Discord says what it does not know. A 404 that does not is not its word for it.
+        answer.map_err(|refused| {
+            if is_gone(&refused.error) && !refused.code.is_some_and(|c| UNKNOWN.contains(&c)) {
+                return failure(GetErrorClass::Transient, None, refused.error.to_string());
+            }
+            refused.error
+        })
     }
 
     /// A read of the guild itself. A 404 does not say whether the guild was deleted or the bot
@@ -244,10 +256,8 @@ impl Source<'_> {
     /// The guild's channels that are sources, by id; `only` narrows them.
     async fn channels(&self, guild: &Guild, only: &[String]) -> Result<Vec<Channel>, GetError> {
         let value = self.guild_call(&guild.id, "channels").await?;
-        let mut channels: Vec<Channel> = value
-            .as_array()
-            .into_iter()
-            .flatten()
+        let mut channels: Vec<Channel> = listed(Some(&value), "channels")?
+            .iter()
             .filter_map(|c| Channel::from_discord(c, guild))
             .filter(|c| only.is_empty() || only.contains(&c.id))
             .collect();
@@ -444,7 +454,7 @@ impl Source<'_> {
 
     async fn active(&self, cursor: &Cursor, work: &Work) -> Result<Read, GetError> {
         let value = self.guild_call(&cursor.guild, "threads/active").await?;
-        let mut threads = list_of(&value, "threads").to_vec();
+        let mut threads = listed(value.get("threads"), "threads")?.to_vec();
         if matches!(work, Work::Reopened) {
             let started = (cursor.started * 1000.0) as i64;
             threads.retain(|t| !item_v2::archive_change_ms(t).is_some_and(|at| at < started));
@@ -460,7 +470,7 @@ impl Source<'_> {
         route: &str,
     ) -> Result<Read, GetError> {
         let value = self.archive(channel, route, cursor.place.as_ref()).await?;
-        let threads = list_of(&value, "threads");
+        let threads = listed(value.get("threads"), "threads")?;
         let items = Self::thread_entries(&cursor.guild, &cursor.channels, threads);
         if value.get("has_more").and_then(Value::as_bool) != Some(true) {
             return Ok((items, None));
@@ -507,7 +517,7 @@ impl Source<'_> {
                 &[("limit", PAGE.to_string()), ("after", after)],
             )
             .await?;
-        let mut messages: Vec<&Value> = value.as_array().into_iter().flatten().collect();
+        let mut messages: Vec<&Value> = listed(Some(&value), "messages")?.iter().collect();
         self.check_content(&messages, &mut cursor.content).await?;
         messages.sort_by(|a, b| {
             item_v2::id_order(
@@ -551,14 +561,15 @@ impl Source<'_> {
         Ok((items, next))
     }
 
-    /// One channel as a source (its readers included), or `gone`.
+    /// One channel as a source (its readers included); `gone` when Discord does not know it.
     async fn channel(&self, guild: &Guild, id: &str) -> Result<Channel, GetError> {
         let value = self.call(&format!("/channels/{id}"), &[]).await?;
         Channel::from_discord(&value, guild).ok_or_else(|| {
             failure(
                 GetErrorClass::Permanent,
-                Some(crate::source_http::GONE),
-                format!("{id} is not a text, announcement or forum channel"),
+                // It is there, so nothing in it is known to be deleted.
+                Some("channel_unsupported"),
+                format!("{id} is not a text, announcement, forum or media channel"),
             )
         })
     }
@@ -566,7 +577,8 @@ impl Source<'_> {
     /// Whether nothing in a read means nothing is there. Without Read Message History Discord
     /// answers a history with no messages, but refuses the archived threads.
     async fn check_history(&self, channel: &str) -> Result<(), GetError> {
-        self.archive(channel, PUBLIC, None).await.map(|_| ())
+        let value = self.archive(channel, PUBLIC, None).await?;
+        listed(value.get("threads"), "threads").map(|_| ())
     }
 
     /// Messages oldest first from `after`, up to `until` (a snowflake) when given.
@@ -584,7 +596,7 @@ impl Source<'_> {
                     &[("limit", PAGE.to_string()), ("after", after.clone())],
                 )
                 .await?;
-            let mut page: Vec<Value> = value.as_array().cloned().unwrap_or_default();
+            let mut page = listed(Some(&value), "messages")?.to_vec();
             page.sort_by(|a, b| {
                 item_v2::id_order(
                     &item_v2::id(a).unwrap_or_default(),
@@ -677,6 +689,9 @@ impl Source<'_> {
             }
         };
         if item.is_none() {
+            if truncated.is_some() {
+                return Err(cut_short(key));
+            }
             self.check_history(&place).await?;
         }
         Ok(item.map(|mut item| {
@@ -1215,8 +1230,32 @@ mod tests {
         ];
         let mut no_server = roles();
         no_server.status = 404;
+        no_server.body = json!({"message": "Unknown Guild", "code": 10004});
+        // A 404 that is not Discord's own word: anything on the way may have answered it.
+        let bare = json!({"message": "404: Not Found", "code": 0});
+        let bare = vec![roles(), info(T, 404, bare), info("300", 404, json!({}))];
+        // A channel of a kind this source does not read, or an answer that is no channel.
+        let stage = json!({"id": "300", "type": 13, "name": "stage"});
+        let other_kind = vec![roles(), thread(), info("300", 200, stage)];
+        let no_channel = vec![roles(), thread(), info("300", 200, json!({}))];
+        // A success that holds no list is not an empty list.
+        let no_list = vec![
+            roles(),
+            thread(),
+            info("300", 200, channel("300")),
+            messages(T, json!({})),
+            day(json!({})),
+        ];
         // The bot left the server, may not read history, or gets every text blank.
-        for exchanges in [vec![no_server], empty(403), blank] {
+        for exchanges in [
+            vec![no_server],
+            empty(403),
+            blank,
+            bare,
+            other_kind,
+            no_channel,
+            no_list,
+        ] {
             let batch = get(&http(exchanges), &keys).await;
             assert_eq!(
                 (batch.gone.len(), batch.failed.len()),
@@ -1235,6 +1274,47 @@ mod tests {
             info("300", 404, unknown),
         ]);
         assert_eq!(get(&deleted, &keys).await.gone, keys);
+    }
+
+    #[tokio::test]
+    async fn a_day_whose_read_stops_early_is_not_gone() {
+        // Every page the read may take holds only joins.
+        let first = item_v2::snowflake_at(1_764_633_600);
+        let info = ex("/channels/300", json!({}), 200, channel("300"));
+        let mut all = vec![roles(), info, archive("300", PUBLIC, 200)];
+        for page in 0..MAX_PAGES as u64 {
+            let start = first + page * PAGE as u64;
+            let joins: Vec<Value> = (start..start + PAGE as u64)
+                .map(|id| json!({"id": id.to_string(), "type": 7, "content": ""}))
+                .collect();
+            let query = json!({"limit": "100", "after": (start - 1).to_string()});
+            let joins = Value::Array(joins);
+            all.push(ex("/channels/300/messages", query, 200, joins));
+        }
+        let batch = get(&http(all), &[DAY_300]).await;
+        assert!(batch.gone.is_empty());
+        assert_eq!(code(&batch.failed[DAY_300]), Some("read_cut_short"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_its_list_never_ends_a_listing_complete() {
+        let named = json!({"guild_id": G, "channels": ["300"]});
+        let broken = |at: usize| {
+            let mut all = vec![roles(), channels(&["300"]), active(json!([]))];
+            all.extend(whole("300"));
+            // Past the roles, which hold permissions, not items.
+            all[at].body = json!({});
+            http(all)
+        };
+        for at in 1..6 {
+            let http = broken(at);
+            let (end, _, page) = walk(&http, named.clone()).await;
+            // The private archive (4) is also read before the walk, to see if it may be full.
+            assert_eq!((end.stop_reason, end.complete), (StopReason::Error, false));
+            let error = page.error.unwrap();
+            assert_eq!(code(&error), Some("malformed_answer"), "{at}");
+            assert_eq!(error.class, GetErrorClass::Transient);
+        }
     }
 
     #[test]
