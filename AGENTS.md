@@ -14,6 +14,8 @@ Map: `docs/system/INDEX.md`. Search: `tusker docs find <terms>`. Commands and so
 - **Personal data:** reading real mail, notes, messages, reminders, contacts or other personal data
   through a connector needs Sarav's explicit permission. Without it, build the code and hand him the
   exact test command.
+- **Test copies on the Air:** delete the ones you made yourself when you finish, without asking
+  (Sarav, 23 Dec 2026). Any other build cache still needs his OK.
 - **Docs:** a change to public behaviour updates its page in `docs/system/` (connectors, cli, mcp,
   security).
 
