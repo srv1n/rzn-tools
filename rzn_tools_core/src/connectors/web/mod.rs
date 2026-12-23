@@ -115,6 +115,13 @@ mod served_tests;
 enum PageFetch {
     NotModified(fetch::Validators),
     Page(Box<WebContent>, Box<item_v2::FetchedPage>),
+    /// The page did not come: why, typed for a source's retry clock.
+    Failed(crate::item::GetError),
+}
+
+/// A failed page as the text tools report it.
+fn failed(failure: crate::item::GetError) -> ConnectorError {
+    ConnectorError::Other(failure.message.unwrap_or_default())
 }
 
 #[derive(Clone)]
@@ -200,8 +207,8 @@ impl WebConnector {
         Ok(headers)
     }
 
-    /// Fetch one page once, paced, with `validators`; a block (403, 429 after back-off, a bot
-    /// wall) or any other failed status is an error naming it.
+    /// Fetch one page once, paced, with `validators`. A sign-in page, a block (403, 429 after
+    /// back-off, a bot wall) or any other failed status is [`PageFetch::Failed`], naming it.
     async fn fetch_page(
         &self,
         url: &str,
@@ -210,7 +217,7 @@ impl WebConnector {
         validators: &fetch::Validators,
     ) -> Result<PageFetch, ConnectorError> {
         let headers = self.request_headers(browser, cookies)?;
-        let fetched = fetch::get(
+        let fetched = match fetch::get(
             &self.client,
             url,
             &headers,
@@ -218,7 +225,20 @@ impl WebConnector {
             self.gap,
             fetch::WEB_RETRIES,
         )
-        .await?;
+        .await
+        {
+            Ok(fetched) => fetched,
+            // No answer, or one that broke off, after the retries.
+            Err(ConnectorError::Other(message)) => {
+                return Ok(PageFetch::Failed(crate::item::GetError {
+                    class: crate::item::GetErrorClass::Transient,
+                    retry_after_s: None,
+                    code: Some("unreachable".into()),
+                    message: Some(message),
+                }))
+            }
+            Err(error) => return Err(error),
+        };
         if fetched.status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(PageFetch::NotModified(fetch::Validators {
                 etag: fetched.validators.etag.or_else(|| validators.etag.clone()),
@@ -229,14 +249,8 @@ impl WebConnector {
             }));
         }
         let text = String::from_utf8_lossy(&fetched.body).into_owned();
-        if let Some(reason) = page::blocked(fetched.status, &text) {
-            return Err(ConnectorError::Other(format!("{reason} from {url}")));
-        }
-        if !fetched.status.is_success() {
-            return Err(ConnectorError::Other(format!(
-                "HTTP {} from {url}",
-                fetched.status.as_u16()
-            )));
+        if let Some(failure) = page::failure(url, &fetched, &text) {
+            return Ok(PageFetch::Failed(failure));
         }
         let media_type = fetched
             .content_type
@@ -306,6 +320,7 @@ impl WebConnector {
             .await?
         {
             PageFetch::Page(content, _) => Ok(*content),
+            PageFetch::Failed(failure) => Err(failed(failure)),
             PageFetch::NotModified(_) => Err(ConnectorError::Other(format!(
                 "{url} answered 304 to a request without validators"
             ))),
@@ -904,6 +919,12 @@ you need specific fields (e.g., title/price) and scrape_url is too noisy.",
                     .fetch_page(url, &browser, cookies.as_deref(), &validators)
                     .await?;
                 match (fetched, output_format == OutputFormat::ItemV2) {
+                    (PageFetch::Failed(failure), true) => {
+                        let mut batch = crate::item::ItemsBatch::default();
+                        batch.failed.insert(item_v2::normalize_url(url)?, failure);
+                        crate::utils::structured_result(&batch)
+                    }
+                    (PageFetch::Failed(failure), false) => Err(failed(failure)),
                     (PageFetch::NotModified(validators), true) => {
                         let key = item_v2::normalize_url(url)?;
                         crate::utils::structured_result(&item_v2::not_modified_item(

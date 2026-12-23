@@ -39,6 +39,25 @@ fn answer(path: &str, if_none_match: Option<&str>) -> (u16, &'static str, String
             PAGE_A.into(),
         ),
         "/b" => (403, "", "denied".into()),
+        "/members" => (
+            302,
+            "\r\nLocation: http://site.test/login?next=/members",
+            String::new(),
+        ),
+        "/login" => (
+            200,
+            "\r\nContent-Type: text/html",
+            "<html><body><form>Email and password</form></body></html>".into(),
+        ),
+        "/token" => (401, "", String::new()),
+        "/wall" => (
+            403,
+            "\r\nContent-Type: text/html",
+            "<title>Just a moment...</title>".into(),
+        ),
+        "/old" => (410, "", String::new()),
+        "/busy" => (429, "\r\nRetry-After: 0", String::new()),
+        "/broken" => (500, "", String::new()),
         _ => (404, "", String::new()),
     }
 }
@@ -152,16 +171,10 @@ async fn a_proxied_site_is_listed_and_fetched_only_through_its_proxy() {
     .unwrap();
     assert!(again.document.unwrap().not_modified);
 
-    // A 403 is a block, named as one.
-    let error = call(
-        &web,
-        "scrape_url",
-        json!({"item_ref": "http://site.test/b", "output_format": "item_v2"}),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("blocked: HTTP 403"), "{error}");
+    // A 403 is a block, named as one, and it fails its own key.
+    let failure = failure_of(&web, "/b").await;
+    assert_eq!(failure.code.as_deref(), Some("http_403"));
+    assert!(failure.message.unwrap().contains("blocked: HTTP 403"));
 
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
@@ -174,4 +187,77 @@ async fn a_proxied_site_is_listed_and_fetched_only_through_its_proxy() {
     assert!(seen
         .iter()
         .any(|(target, inm)| target.ends_with("/a") && inm.is_some()));
+}
+
+/// Why a page's get failed, as an index reads it.
+async fn failure_of(web: &WebConnector, path: &str) -> crate::item::GetError {
+    let url = format!("http://site.test{path}");
+    let output = call(
+        web,
+        "scrape_url",
+        json!({"item_ref": url, "output_format": "item_v2"}),
+    )
+    .await
+    .unwrap();
+    let mut answer = crate::item::get_answer_from_value(output).unwrap();
+    assert!(answer.items.is_empty() && answer.gone.is_empty());
+    answer.failed.remove(&url).expect("the page's own failure")
+}
+
+#[tokio::test]
+async fn each_failed_page_says_why_and_none_is_permanent() {
+    use crate::item::GetErrorClass::{RateLimited, Transient};
+    let port = serve(Default::default()).await;
+    let web = connector(port).await;
+    for (path, class, code) in [
+        ("/members", Transient, "login_required"),
+        ("/token", Transient, "login_required"),
+        ("/wall", Transient, "bot_check"),
+        ("/missing", Transient, "gone"),
+        ("/old", Transient, "gone"),
+        ("/busy", RateLimited, "rate_limited"),
+        ("/broken", Transient, "http_500"),
+    ] {
+        let failure = failure_of(&web, path).await;
+        assert_eq!(failure.code.as_deref(), Some(code), "{path}");
+        assert_eq!(failure.class, class, "{path}");
+    }
+    assert_eq!(failure_of(&web, "/busy").await.retry_after_s, Some(0));
+    // A site that does not answer at all.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let down = connector(closed.local_addr().unwrap().port()).await;
+    drop(closed);
+    let failure = failure_of(&down, "/a").await;
+    assert_eq!(failure.code.as_deref(), Some("unreachable"));
+    assert_eq!(failure.class, Transient);
+    // A text read still ends in an error that names the reason.
+    let error = call(&web, "scrape_url", json!({"url": "http://site.test/wall"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("blocked: HTTP 403"), "{error}");
+}
+
+/// Two reads of one host are at least the gap apart, however many callers ask at once.
+#[tokio::test]
+async fn one_host_is_asked_at_least_a_gap_apart() {
+    let port = serve(Default::default()).await;
+    let mut web = connector(port).await;
+    web.gap = Duration::from_millis(300);
+    let read = |path: &'static str| {
+        let web = &web;
+        async move {
+            let url = format!("http://paced.test{path}");
+            call(
+                web,
+                "scrape_url",
+                json!({"item_ref": url, "output_format": "item_v2"}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let started = std::time::Instant::now();
+    tokio::join!(read("/a"), read("/missing"), read("/old"));
+    assert!(started.elapsed() >= Duration::from_millis(600));
 }

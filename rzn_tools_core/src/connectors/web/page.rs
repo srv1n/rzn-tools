@@ -285,6 +285,61 @@ const WALLS: &[&str] = &[
     "awswafcookiedomainlist",
 ];
 
+/// Why an answer to `url` is not the page, or `None` when it is. No failure is `permanent`: a
+/// wall comes down, a page comes back, and only its list says that it is no longer wanted.
+pub(super) fn failure(
+    url: &str,
+    fetched: &crate::source_http::pace::Fetched,
+    body: &str,
+) -> Option<crate::item::GetError> {
+    use crate::item::GetErrorClass::{RateLimited, Transient};
+    use reqwest::StatusCode;
+    let status = fetched.status;
+    let blocked = blocked(status, body);
+    let (class, code) = match status {
+        StatusCode::TOO_MANY_REQUESTS => (RateLimited, "rate_limited".to_string()),
+        StatusCode::UNAUTHORIZED => (Transient, "login_required".to_string()),
+        StatusCode::NOT_FOUND | StatusCode::GONE => (Transient, "gone".to_string()),
+        _ if walled(body) && blocked.is_some() => (Transient, "bot_check".to_string()),
+        s if !s.is_success() => (Transient, format!("http_{}", s.as_u16())),
+        _ if sent_to_sign_in(url, &fetched.final_url) => (Transient, "login_required".to_string()),
+        _ => return None,
+    };
+    let reason = match (&blocked, status.is_success()) {
+        (Some(reason), _) => reason.clone(),
+        (None, true) => "blocked: sign-in page".to_string(),
+        (None, false) => format!("HTTP {}", status.as_u16()),
+    };
+    Some(crate::item::GetError {
+        class,
+        retry_after_s: fetched.retry_after,
+        code: Some(code),
+        message: Some(format!("{reason} from {url}")),
+    })
+}
+
+fn walled(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    WALLS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Whether a request for a page was answered by a redirect to a sign-in page.
+fn sent_to_sign_in(url: &str, final_url: &str) -> bool {
+    const SIGN_IN: &[&str] = &["login", "log-in", "signin", "sign-in", "sign_in", "sso"];
+    let names_sign_in = |url: &str| {
+        url::Url::parse(url).is_ok_and(|url| {
+            url.path_segments().is_some_and(|mut parts| {
+                parts.any(|part| {
+                    let part = part.to_ascii_lowercase();
+                    let part = part.split('.').next().unwrap_or_default();
+                    SIGN_IN.contains(&part)
+                })
+            })
+        })
+    };
+    names_sign_in(final_url) && !names_sign_in(url)
+}
+
 /// Why a fetched answer is a block rather than the page, or `None`.
 pub(super) fn blocked(status: reqwest::StatusCode, body: &str) -> Option<String> {
     use reqwest::StatusCode;
