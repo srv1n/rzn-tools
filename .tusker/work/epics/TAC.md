@@ -12,8 +12,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-20T16:23:52Z"
-updated_at: "2026-12-21T01:39:32Z"
-state_rev: "sha256:786346ec41ee3e636779c41f0f05dff2a0911fbf336dd195f93e28748fd6f009"
+updated_at: "2026-12-23T05:00:52Z"
+state_rev: "sha256:e60ea72087ef2ed67e69623007e18815ba07e977892d11c4985b02977a17879e"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -40,7 +40,7 @@ TBD.
 
 | Gate | Owner | Blocks | Action |
 |---|---|---|---|
-| _None._ |  |  |  |
+| [[TAC-G-0001]] | human:sarav | [[TAC-T-0007]] | Do backend gates SRC-G-0003 (Slack test workspace and app) and SRC-G-0004 (Discord test server and bot). Then put these in the backend's .secrets/e2e/local.env, never in chat: RZN_SLACK_E2E_BOT_TOKEN (the app's OAuth & Permissions page, Bot User OAuth Token; SRC-G-0003 does not ask for it), RZN_DISCORD_E2E_BOT_TOKEN and RZN_DISCORD_E2E_GUILD_ID. |
 
 ## Active work
 
@@ -48,7 +48,7 @@ TBD.
 
 | Task | Status | Next owner | Next action |
 |---|---|---|---|
-| _None._ |  |  |  |
+| [[TAC-T-0007]] | ready | human:sarav | Accept, waive, or return rework for TAC-G-0001. |
 
 ## Recently completed
 
@@ -61,3 +61,4 @@ TBD.
 | [[TAC-T-0003]] |  | 2026-12-20T16:49:25Z |
 | [[TAC-T-0004]] |  | 2026-12-20T16:49:25Z |
 | [[TAC-T-0005]] |  | 2026-12-21T01:39:32Z |
+| [[TAC-T-0006]] |  | 2026-12-23T05:00:52Z |
