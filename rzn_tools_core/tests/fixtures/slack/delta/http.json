@@ -23,7 +23,7 @@
       "url": "https://slack.com/api/conversations.list",
       "query": {
         "types": "public_channel,private_channel",
-        "exclude_archived": "true",
+        "exclude_archived": "false",
         "limit": "200"
       },
       "status": 200,
@@ -191,6 +191,29 @@
       "body": {
         "ok": false,
         "error": "thread_not_found"
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://slack.com/api/conversations.history",
+      "query": {
+        "channel": "C02PRIVATE",
+        "latest": "1764690000.000100",
+        "inclusive": "true",
+        "limit": "1"
+      },
+      "status": 200,
+      "body": {
+        "ok": true,
+        "messages": [
+          {
+            "type": "message",
+            "ts": "1764610000.000100",
+            "user": "U03CAROL",
+            "text": "kickoff tomorrow"
+          }
+        ],
+        "has_more": false
       }
     }
   ]

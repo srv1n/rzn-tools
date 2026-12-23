@@ -18,7 +18,7 @@ use crate::auth_store::{AuthStore, FileAuthStore};
 use crate::capabilities::{ConnectorConfigSchema, Field, FieldType};
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
-use crate::source_http::{into_connector_error, SourceHttp};
+use crate::source_http::{bad_argument, into_connector_error, SourceHttp};
 use crate::utils::{
     collect_paginated_with_cursor, structured_result, structured_result_with_text, Page,
 };
@@ -126,13 +126,10 @@ impl SlackConnector {
             token: token.as_deref(),
         };
         match name {
-            "list" => structured_result(&source.list(args).await.map_err(into_connector_error)?),
-            "principals" => structured_result(
-                &source
-                    .principals(args)
-                    .await
-                    .map_err(into_connector_error)?,
-            ),
+            "list" => structured_result(&source.list(args).await.map_err(bad_argument)?),
+            "principals" => {
+                structured_result(&source.principals(args).await.map_err(bad_argument)?)
+            }
             _ => {
                 let keys = source::get_keys(args);
                 if keys.is_empty() || keys.len() > source::GET_BATCH_MAX as usize {
@@ -169,9 +166,9 @@ fn source_tools() -> Vec<Tool> {
         ),
         source_tool(
             "list",
-            "One page of the channels the app is in, as rzn.items/v2 entries: a thread per message with replies, a channel_day per channel and UTC day of other messages. With since (Unix seconds, the last page's state) only what changed, removed keys included.",
+            "One page of the channels the app is in, as rzn.items/v2 entries: a thread per message with replies, a channel_day per channel and UTC day of other messages. With since (Unix seconds, the last page's state) only what changed, removed keys included. stop_reason limit means a channel could not be read whole.",
             json!({"type": "object", "properties": {
-                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel ids; all the app is in when absent"},
+                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel ids; all the app is in when absent. Only a listing that names them is full: a key missing from it was deleted"},
                 "types": {"type": "string", "description": "public_channel,private_channel (default)"},
                 "since": {"type": "string"},
                 "cursor": {"type": "string"},

@@ -4,17 +4,21 @@
 //! Delta: `since` is Unix seconds from the previous listing's `state`. A delta listing reads
 //! `conversations.history` from `oldest = since - 7 days`, cut to UTC midnight, so a thread
 //! whose root is in that window and got a new reply, and every day in it, is listed again; the
-//! walk drops unchanged markers. A reply to an older thread is caught by the weekly full
-//! listing, whose absent keys are deletes. A `message_deleted` in history is reported in
-//! `removed`.
+//! walk drops unchanged markers. A reply to an older thread is caught by the next full listing.
+//! A `message_deleted` in history is reported in `removed`.
+//!
+//! Absence: Slack does not say which channels the app was removed from, so a listing of all its
+//! channels is a `feed`. One that names its `channels` is `full`. A channel that could not be read
+//! whole (missing, refused, or with messages hidden by the workspace's plan) ends either partial.
+//! `gone` needs the same proof: the channel answered and the item is not in it.
 
 use super::item_v2::{self, Channel};
 use crate::item::{GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, Listing, PageMode};
-use crate::source_http::{failure, is_gone, SourceHttp, AUTH_FAILED, GONE};
+use crate::source_http::{failed_page, failure, is_gone, SourceHttp, Unread, AUTH_FAILED, GONE};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const API: &str = "https://slack.com/api";
 /// Keys per get call.
@@ -47,6 +51,14 @@ struct Cursor {
     team: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oldest: Option<String>,
+    /// The call named its channels: a key missing from them was deleted.
+    #[serde(default)]
+    full: bool,
+    /// How many channels the listing covers, and those it could not read whole.
+    #[serde(default)]
+    parts: usize,
+    #[serde(default)]
+    unread: Unread,
     /// Channels still to read, the current one first.
     queue: Vec<Channel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,7 +94,8 @@ fn slack_error(method: &str, code: &str) -> GetError {
         "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" => {
             failure(GetErrorClass::Permanent, Some(AUTH_FAILED), message)
         }
-        "channel_not_found" | "thread_not_found" | "message_not_found" | "user_not_found" => {
+        // `channel_not_found` is not here: a private channel the app was removed from may answer it.
+        "thread_not_found" | "message_not_found" | "user_not_found" => {
             failure(GetErrorClass::Permanent, Some(GONE), message)
         }
         "ratelimited" => GetError {
@@ -96,6 +109,31 @@ fn slack_error(method: &str, code: &str) -> GetError {
         }
         other => failure(GetErrorClass::Permanent, Some(other), message),
     }
+}
+
+/// Slack answered, but the workspace's plan hides older messages, so nothing missing from the
+/// answer is known to be deleted.
+fn hidden(channel: &str) -> GetError {
+    failure(
+        GetErrorClass::Permanent,
+        Some("history_hidden"),
+        format!("{channel}: the workspace's plan hides older messages"),
+    )
+}
+
+/// `is_limited`: "there are messages before the current result set, but they are beyond the
+/// message limit" (https://docs.slack.dev/reference/methods/conversations.history).
+fn is_limited(value: &Value) -> bool {
+    value.get("is_limited").and_then(Value::as_bool) == Some(true)
+}
+
+/// Every page of one read of messages.
+struct Messages {
+    all: Vec<Value>,
+    /// The read stopped at `MAX_PAGES`.
+    truncated: bool,
+    /// The plan hides messages older than these.
+    limited: bool,
 }
 
 fn next_cursor(value: &Value) -> Option<String> {
@@ -146,7 +184,12 @@ impl Source<'_> {
         let value = self
             .http
             .get_json(&format!("{API}/{method}"), query, self.token)
-            .await?;
+            .await
+            // Slack names a missing thing in a 200 body: a bare 404 says nothing about it.
+            .map_err(|error| match is_gone(&error) {
+                true => failure(GetErrorClass::Transient, None, error.to_string()),
+                false => error,
+            })?;
         if value.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(value);
         }
@@ -172,18 +215,20 @@ impl Source<'_> {
             })
     }
 
-    /// The channels the app is a member of, by id.
+    /// The channels the app is a member of, by id, and whether Slack's list was read to its end.
     async fn member_channels(
         &self,
         types: &str,
         only: &[String],
-    ) -> Result<Vec<Channel>, GetError> {
+        archived: bool,
+    ) -> Result<(Vec<Channel>, bool), GetError> {
         let mut channels = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut whole = false;
         for _ in 0..MAX_PAGES {
             let mut query = vec![
                 ("types", types.to_string()),
-                ("exclude_archived", "true".to_string()),
+                ("exclude_archived", (!archived).to_string()),
                 ("limit", PAGE.to_string()),
             ];
             if let Some(c) = &cursor {
@@ -202,15 +247,67 @@ impl Source<'_> {
             );
             cursor = next_cursor(&value);
             if cursor.is_none() {
+                whole = true;
                 break;
             }
         }
         channels.sort_by(|a, b| a.id.cmp(&b.id));
         channels.dedup_by(|a, b| a.id == b.id);
-        Ok(channels)
+        Ok((channels, whole))
     }
 
-    /// One page of the listing: one `conversations.history` page of one channel.
+    /// Where a listing begins: the channels it covers, archived ones included.
+    async fn start(
+        &self,
+        types: &str,
+        only: &[String],
+        since: Option<f64>,
+    ) -> Result<Cursor, GetError> {
+        let started = self.http.now_unix() - SKEW_S;
+        let team = self.team().await?;
+        let (queue, whole) = self.member_channels(types, only, true).await?;
+        let missing: BTreeSet<&String> = only
+            .iter()
+            .filter(|id| queue.iter().all(|c| c.id != **id))
+            .collect();
+        let mut parts = queue.len() + missing.len();
+        let mut unread = Unread::default();
+        for id in missing {
+            let message = format!("{id}: the app is not in this channel, or it no longer exists");
+            unread.add(
+                id,
+                failure(
+                    GetErrorClass::Permanent,
+                    Some("channel_not_listed"),
+                    message,
+                ),
+            );
+        }
+        if only.is_empty() && !whole {
+            let message = format!("more than {MAX_PAGES} pages of channels");
+            unread.add(
+                "conversations.list",
+                failure(GetErrorClass::Permanent, Some("too_many_channels"), message),
+            );
+            parts += 1;
+        }
+        Ok(Cursor {
+            started,
+            team,
+            oldest: since.map(|since| {
+                let from = since.floor() as i64 - LOOKBACK_S;
+                format!("{}.000000", from - from.rem_euclid(DAY_S))
+            }),
+            full: !only.is_empty(),
+            parts,
+            unread,
+            queue,
+            ..Cursor::default()
+        })
+    }
+
+    /// One page of the listing: one `conversations.history` page of one channel. What Slack
+    /// refuses is in the page; an `Err` is the caller's own bad argument.
     pub async fn list(&self, args: &Map<String, Value>) -> Result<ItemsPage, GetError> {
         let since = text_arg(args, "since").map(|s| {
             s.parse::<f64>().map_err(|_| {
@@ -240,19 +337,19 @@ impl Source<'_> {
                 };
                 let types = text_arg(args, "types")
                     .unwrap_or_else(|| "public_channel,private_channel".into());
-                Cursor {
-                    started: self.http.now_unix() - SKEW_S,
-                    team: self.team().await?,
-                    oldest: since.map(|since| {
-                        let from = since.floor() as i64 - LOOKBACK_S;
-                        format!("{}.000000", from - from.rem_euclid(DAY_S))
-                    }),
-                    queue: self.member_channels(&types, &only).await?,
-                    ..Cursor::default()
+                match self.start(&types, &only, since).await {
+                    Ok(cursor) => cursor,
+                    Err(error) => return Ok(failed_page(Vec::new(), Listing::Feed, error)),
                 }
             }
         };
         let mode = cursor.oldest.as_ref().map(|_| PageMode::Delta);
+        // A delta page names only what changed: absence means nothing.
+        let listing = if mode.is_none() && cursor.full {
+            Listing::Full
+        } else {
+            Listing::Feed
+        };
         let mut items: Vec<Item> = Vec::new();
         let mut removed = Vec::new();
         if let Some(channel) = cursor.queue.first().cloned() {
@@ -263,7 +360,23 @@ impl Source<'_> {
             if let Some(oldest) = &cursor.oldest {
                 query.push(("oldest", oldest.clone()));
             }
-            let value = self.call("conversations.history", &query).await?;
+            let value = match self.call("conversations.history", &query).await {
+                Ok(value) => value,
+                Err(error) if Unread::is_part(&error) => {
+                    cursor.unread.add(&channel.id, error);
+                    // Nothing more of this channel; its half-read day is not listed.
+                    cursor.open = None;
+                    json!({})
+                }
+                Err(error) => {
+                    let mut page = failed_page(items, listing, error);
+                    page.mode = mode;
+                    return Ok(page);
+                }
+            };
+            if is_limited(&value) {
+                cursor.unread.add(&channel.id, hidden(&channel.id));
+            }
             let team = cursor.team.clone();
             for message in list_of(&value, "messages") {
                 if let Some(deleted) = item_v2::deleted_ts(message) {
@@ -302,20 +415,17 @@ impl Source<'_> {
                 cursor.queue.remove(0);
             }
         }
-        let done = cursor.queue.is_empty();
-        let mut page = ItemsPage::new(
-            items,
-            (!done).then(|| encode(&cursor)),
-            // A delta page names only what changed: absence means nothing.
-            if mode.is_some() {
-                Listing::Feed
-            } else {
-                Listing::Full
-            },
-        );
+        let mut page = if cursor.queue.is_empty() {
+            let started = cursor.started;
+            let mut page = cursor.unread.end(items, listing, cursor.parts);
+            // Only a listing that read everything moves the delta on.
+            page.state = page.proves_end().then(|| ts_text(started));
+            page
+        } else {
+            ItemsPage::new(items, Some(encode(&cursor)), listing)
+        };
         page.mode = mode;
         page.removed = removed;
-        page.state = done.then(|| ts_text(cursor.started));
         Ok(page)
     }
 
@@ -340,8 +450,12 @@ impl Source<'_> {
         &self,
         method: &str,
         query: Vec<(&str, String)>,
-    ) -> Result<(Vec<Value>, bool), GetError> {
-        let mut messages = Vec::new();
+    ) -> Result<Messages, GetError> {
+        let mut read = Messages {
+            all: Vec::new(),
+            truncated: false,
+            limited: false,
+        };
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let mut page_query = query.clone();
@@ -350,13 +464,44 @@ impl Source<'_> {
                 page_query.push(("cursor", c.clone()));
             }
             let value = self.call(method, &page_query).await?;
-            messages.extend(list_of(&value, "messages").iter().cloned());
+            read.all.extend(list_of(&value, "messages").iter().cloned());
+            read.limited |= is_limited(&value);
             cursor = next_cursor(&value);
             if cursor.is_none() {
-                return Ok((messages, false));
+                return Ok(read);
             }
         }
-        Ok((messages, true))
+        read.truncated = true;
+        Ok(read)
+    }
+
+    /// Whether a thread Slack did not find is deleted: `Ok` when the app can read the channel's
+    /// history at that place and the root is not there.
+    async fn thread_is_deleted(&self, channel: &Channel, root_ts: &str) -> Result<(), GetError> {
+        let query = [
+            ("channel", channel.id.clone()),
+            ("latest", root_ts.to_string()),
+            ("inclusive", "true".to_string()),
+            ("limit", "1".to_string()),
+        ];
+        let value = self.call("conversations.history", &query).await?;
+        if is_limited(&value) {
+            return Err(hidden(&channel.id));
+        }
+        if list_of(&value, "messages")
+            .iter()
+            .any(|m| item_v2::ts(m).as_deref() == Some(root_ts))
+        {
+            return Err(failure(
+                GetErrorClass::Transient,
+                None,
+                format!(
+                    "{}: {root_ts} is in history but not as a thread",
+                    channel.id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     async fn get_one(
@@ -379,42 +524,39 @@ impl Source<'_> {
             channels.insert(channel_id.to_string(), channel);
         }
         let channel = &channels[channel_id];
-        let (item, truncated) = if kind == "thread" {
-            let (messages, truncated) = self
-                .messages(
-                    "conversations.replies",
-                    vec![("channel", channel.id.clone()), ("ts", rest.to_string())],
-                )
-                .await?;
-            (
-                item_v2::thread_item(&team, channel, &messages),
-                truncated.then_some(messages.len()),
-            )
+        let (item, read) = if kind == "thread" {
+            let query = vec![("channel", channel.id.clone()), ("ts", rest.to_string())];
+            let read = match self.messages("conversations.replies", query).await {
+                Ok(read) if !read.all.is_empty() => read,
+                Err(error) if !is_gone(&error) => return Err(error),
+                _ => {
+                    self.thread_is_deleted(channel, rest).await?;
+                    return Ok(None);
+                }
+            };
+            (item_v2::thread_item(&team, channel, &read.all), read)
         } else {
             let start = day_start(rest).ok_or_else(|| {
                 failure(GetErrorClass::Permanent, None, format!("{key}: bad day"))
             })?;
-            let (messages, truncated) = self
-                .messages(
-                    "conversations.history",
-                    vec![
-                        ("channel", channel.id.clone()),
-                        ("oldest", format!("{start}.000000")),
-                        ("latest", format!("{}.999999", start + DAY_S - 1)),
-                        ("inclusive", "true".to_string()),
-                    ],
-                )
-                .await?;
-            (
-                item_v2::day_item(&team, channel, rest, &messages),
-                truncated.then_some(messages.len()),
-            )
+            let query = vec![
+                ("channel", channel.id.clone()),
+                ("oldest", format!("{start}.000000")),
+                ("latest", format!("{}.999999", start + DAY_S - 1)),
+                ("inclusive", "true".to_string()),
+            ];
+            let read = self.messages("conversations.history", query).await?;
+            let item = item_v2::day_item(&team, channel, rest, &read.all);
+            if item.is_none() && read.limited {
+                return Err(hidden(&channel.id));
+            }
+            (item, read)
         };
         Ok(item.map(|mut item| {
-            if let Some(read) = truncated {
+            if read.truncated {
                 item.truncated = Some(crate::item::Truncated {
                     reason: format!("more than {MAX_PAGES} pages"),
-                    returned_blocks: read as u64,
+                    returned_blocks: read.all.len() as u64,
                     total_blocks_hint: None,
                 });
             }
@@ -422,8 +564,8 @@ impl Source<'_> {
         }))
     }
 
-    /// Answers per key: an item, `gone` (no longer at Slack, or nothing left in it) or a typed
-    /// failure. One bad key never fails the others.
+    /// Answers per key: an item, `gone` (the channel answered and nothing is left of the item) or
+    /// a typed failure. One bad key never fails the others.
     pub async fn get(&self, keys: &[String]) -> ItemsBatch {
         let mut batch = ItemsBatch::default();
         let mut channels = BTreeMap::new();
@@ -431,7 +573,6 @@ impl Source<'_> {
             match self.get_one(key, &mut channels).await {
                 Ok(Some(item)) => batch.items.push(item),
                 Ok(None) => batch.gone.push(key.clone()),
-                Err(error) if is_gone(&error) => batch.gone.push(key.clone()),
                 Err(error) => {
                     batch.failed.insert(key.clone(), error);
                 }
@@ -443,18 +584,31 @@ impl Source<'_> {
     /// The source's groups with their members (spec 4.2 item 4): one private channel, DM or
     /// group DM per page, as a `principal` entry whose `fields.members` lists user ids, plus one
     /// `principal` entry per member user with the email `users.info` gives. An email that two
-    /// users share is dropped from both: an ambiguous match fails closed.
+    /// users share is dropped from both: an ambiguous match fails closed. An `Err` is the
+    /// caller's own bad argument, as in `list`.
     pub async fn principals(&self, args: &Map<String, Value>) -> Result<ItemsPage, GetError> {
-        let mut cursor: Cursor = match text_arg(args, "cursor") {
-            Some(text) => decode(&text)?,
-            None => {
-                let types = text_arg(args, "types").unwrap_or_else(|| "private_channel".into());
-                Cursor {
-                    team: self.team().await?,
-                    queue: self.member_channels(&types, &[]).await?,
-                    ..Cursor::default()
-                }
-            }
+        let cursor = text_arg(args, "cursor")
+            .map(|text| decode(&text))
+            .transpose()?;
+        let types = text_arg(args, "types").unwrap_or_else(|| "private_channel".into());
+        Ok(self
+            .principals_page(cursor, &types)
+            .await
+            .unwrap_or_else(|error| failed_page(Vec::new(), Listing::Full, error)))
+    }
+
+    async fn principals_page(
+        &self,
+        cursor: Option<Cursor>,
+        types: &str,
+    ) -> Result<ItemsPage, GetError> {
+        let mut cursor = match cursor {
+            Some(cursor) => cursor,
+            None => Cursor {
+                team: self.team().await?,
+                queue: self.member_channels(types, &[], false).await?.0,
+                ..Cursor::default()
+            },
         };
         let mut items = Vec::new();
         if let Some(channel) = cursor.queue.first().cloned() {
@@ -560,6 +714,275 @@ pub(super) fn get_keys(args: &Map<String, Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::{StopReason, Walk, WalkEnd, WalkStep};
+    use crate::source_http::{Exchange, Recording};
+
+    const NOW: f64 = 1_764_700_000.0;
+
+    fn ex(path: &str, query: Value, status: u16, body: Value) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: format!("{API}/{path}"),
+            query: serde_json::from_value(query).unwrap(),
+            status,
+            retry_after: (status == 429).then_some(45),
+            body,
+        }
+    }
+
+    fn http(exchanges: Vec<Exchange>) -> SourceHttp {
+        SourceHttp::replay(Recording::new(NOW, exchanges))
+    }
+
+    /// Follows a listing the way the platform does: its end, its keys and its delta state.
+    async fn walk(http: &SourceHttp, mut args: Value) -> (WalkEnd, Vec<String>, ItemsPage) {
+        let source = Source { http, token: None };
+        let (mut walk, mut keys) = (Walk::new(100), Vec::new());
+        loop {
+            let page = source.list(args.as_object().unwrap()).await.unwrap();
+            keys.extend(page.items.iter().map(|item| item.key.clone()));
+            match walk.accept(&page) {
+                WalkStep::Next(cursor) => args["cursor"] = json!(cursor),
+                WalkStep::Done(end) => {
+                    assert_eq!(end.problem, None);
+                    return (end, keys, page);
+                }
+            }
+        }
+    }
+
+    async fn get(http: &SourceHttp, keys: &[&str]) -> ItemsBatch {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        Source { http, token: None }.get(&keys).await
+    }
+
+    fn code(error: &GetError) -> Option<&str> {
+        error.code.as_deref()
+    }
+
+    fn auth() -> Exchange {
+        ex(
+            "auth.test",
+            json!({}),
+            200,
+            json!({"ok": true, "team_id": "T1"}),
+        )
+    }
+
+    /// The channel list: `(id, the app is in it, archived)`.
+    fn channels(all: &[(&str, bool, bool)]) -> Exchange {
+        let all: Vec<Value> = all
+            .iter()
+            .map(|(id, member, archived)| {
+                json!({"id": id, "name": id, "is_private": false, "is_member": member, "is_archived": archived})
+            })
+            .collect();
+        ex(
+            "conversations.list",
+            json!({"types": "public_channel,private_channel", "exclude_archived": "false", "limit": "200"}),
+            200,
+            json!({"ok": true, "channels": all}),
+        )
+    }
+
+    fn history(channel: &str, body: Value) -> Exchange {
+        let query = json!({"channel": channel, "limit": "200"});
+        ex("conversations.history", query, 200, body)
+    }
+
+    fn one_message() -> Value {
+        json!({"ok": true, "messages": [
+            {"type": "message", "ts": "1764650000.000100", "user": "U1", "text": "hello"}]})
+    }
+
+    fn refused(error: &str) -> Value {
+        json!({"ok": false, "error": error})
+    }
+
+    const C1_DAY: &str = "slack:T1:C1:day:2025-12-02";
+
+    #[tokio::test]
+    async fn only_named_channels_read_whole_make_a_complete_listing() {
+        // The app was removed from C2: Slack still lists it, but not as a member's channel, and
+        // says nothing at all about a private one.
+        let list = [("C1", true, false), ("C2", false, false)];
+        let http = http(vec![auth(), channels(&list), history("C1", one_message())]);
+        let (end, keys, page) = walk(&http, json!({})).await;
+        assert_eq!(
+            (end.stop_reason, end.complete),
+            (StopReason::Exhausted, false)
+        );
+        assert_eq!(keys, [C1_DAY]);
+        assert!(page.state.is_some(), "a feed still moves its delta on");
+
+        let (end, keys, page) = walk(&http, json!({"channels": ["C1"]})).await;
+        assert!(end.complete && page.state.is_some());
+        assert_eq!(keys, [C1_DAY]);
+
+        let (end, keys, page) = walk(&http, json!({"channels": ["C1", "C2"]})).await;
+        assert_eq!((end.stop_reason, end.complete), (StopReason::Limit, false));
+        assert_eq!(keys, [C1_DAY], "the lost channel does not cost the other");
+        assert_eq!(page.state, None);
+
+        let (end, _, page) = walk(&http, json!({"channels": ["C2"]})).await;
+        assert_eq!(end.stop_reason, StopReason::Error);
+        assert_eq!(
+            code(page.error.as_ref().unwrap()),
+            Some("channel_not_listed")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archived_channel_is_read_and_a_refused_one_costs_only_itself() {
+        let list = [("C1", true, false), ("C2", true, true)];
+        let both = json!({"channels": ["C1", "C2"]});
+        let read = http(vec![
+            auth(),
+            channels(&list),
+            history("C1", one_message()),
+            history("C2", one_message()),
+        ]);
+        let (end, keys, _) = walk(&read, both.clone()).await;
+        assert!(end.complete);
+        assert_eq!(keys, [C1_DAY, "slack:T1:C2:day:2025-12-02"]);
+
+        for error in ["not_in_channel", "channel_not_found", "missing_scope"] {
+            let http = http(vec![
+                auth(),
+                channels(&list),
+                history("C1", refused(error)),
+                history("C2", one_message()),
+            ]);
+            for args in [json!({}), both.clone()] {
+                let (end, keys, page) = walk(&http, args).await;
+                assert_eq!((end.stop_reason, end.complete), (StopReason::Limit, false));
+                assert_eq!(keys, ["slack:T1:C2:day:2025-12-02"], "{error}");
+                assert_eq!(page.state, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_history_and_a_cut_channel_list_end_partial() {
+        let mut limited = one_message();
+        limited["is_limited"] = json!(true);
+        let http_limited = http(vec![
+            auth(),
+            channels(&[("C1", true, false), ("C2", true, false)]),
+            history("C1", limited),
+            history("C2", one_message()),
+        ]);
+        let (end, keys, page) = walk(&http_limited, json!({"channels": ["C1", "C2"]})).await;
+        assert_eq!((end.stop_reason, end.complete), (StopReason::Limit, false));
+        assert_eq!((keys.len(), page.state), (2, None));
+
+        let mut first = channels(&[("C1", true, false)]);
+        first.body["response_metadata"] = json!({"next_cursor": "more"});
+        let mut next = first.clone();
+        next.query.insert("cursor".into(), "more".into());
+        let endless = http(vec![auth(), first, next, history("C1", one_message())]);
+        let (end, keys, page) = walk(&endless, json!({})).await;
+        assert_eq!(end.stop_reason, StopReason::Limit);
+        assert_eq!((keys.len(), page.state), (1, None));
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_and_a_rate_limit_are_typed_pages() {
+        let revoked = || ex("auth.test", json!({}), 200, refused("token_revoked"));
+        let (end, _, page) = walk(&http(vec![revoked()]), json!({})).await;
+        assert_eq!(end.stop_reason, StopReason::Auth);
+        assert_eq!(page.error, None);
+
+        let query = json!({"channel": "C1", "limit": "200"});
+        let limited = ex("conversations.history", query, 429, json!({}));
+        for args in [json!({}), json!({"since": "1764690000"})] {
+            let mut limited = limited.clone();
+            if args.get("since").is_some() {
+                limited
+                    .query
+                    .insert("oldest".into(), "1764028800.000000".into());
+            }
+            let http = http(vec![auth(), channels(&[("C1", true, false)]), limited]);
+            let (end, _, page) = walk(&http, args).await;
+            assert_eq!(end.stop_reason, StopReason::Error);
+            let error = page.error.unwrap();
+            assert_eq!(
+                (error.class, error.retry_after_s),
+                (GetErrorClass::RateLimited, Some(45))
+            );
+        }
+
+        let http = http(vec![revoked()]);
+        let source = Source {
+            http: &http,
+            token: None,
+        };
+        let page = source.principals(&Map::new()).await.unwrap();
+        assert_eq!(page.stop_reason, StopReason::Auth);
+        let args = json!({"cursor": "not-a-cursor"});
+        assert!(source.list(args.as_object().unwrap()).await.is_err());
+        assert!(source.principals(args.as_object().unwrap()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gone_needs_a_channel_that_answered_without_the_item() {
+        const THREAD: &str = "slack:T1:C1:thread:1764650000.000100";
+        let info = |body: Value| ex("conversations.info", json!({"channel": "C1"}), 200, body);
+        let c1 =
+            || info(json!({"ok": true, "channel": {"id": "C1", "name": "c1", "is_private": true}}));
+        let no_thread = || {
+            let query = json!({"channel": "C1", "ts": "1764650000.000100", "limit": "200"});
+            ex(
+                "conversations.replies",
+                query,
+                200,
+                refused("thread_not_found"),
+            )
+        };
+        let at_root = |body: Value| {
+            let query = json!({"channel": "C1", "latest": "1764650000.000100", "inclusive": "true", "limit": "1"});
+            ex("conversations.history", query, 200, body)
+        };
+        let day = |body: Value| {
+            let query = json!({"channel": "C1", "oldest": "1764633600.000000", "latest": "1764719999.999999",
+                "inclusive": "true", "limit": "200"});
+            ex("conversations.history", query, 200, body)
+        };
+        let empty = || json!({"ok": true, "messages": []});
+        let hidden = || json!({"ok": true, "messages": [], "is_limited": true});
+
+        // Access lost: the channel itself is not there, or refuses to be read.
+        for exchanges in [
+            vec![info(refused("channel_not_found"))],
+            vec![ex(
+                "conversations.info",
+                json!({"channel": "C1"}),
+                404,
+                json!({}),
+            )],
+            vec![
+                c1(),
+                no_thread(),
+                at_root(refused("not_in_channel")),
+                day(refused("not_in_channel")),
+            ],
+            // The plan hides it.
+            vec![c1(), no_thread(), at_root(hidden()), day(hidden())],
+        ] {
+            let batch = get(&http(exchanges), &[THREAD, C1_DAY]).await;
+            assert_eq!(
+                (batch.gone.len(), batch.failed.len()),
+                (0, 2),
+                "{:?}",
+                batch.failed
+            );
+            assert!(batch.failed.values().all(|e| !is_gone(e)));
+        }
+        // The channel answered and neither is in it.
+        let deleted = http(vec![c1(), no_thread(), at_root(empty()), day(empty())]);
+        let batch = get(&deleted, &[THREAD, C1_DAY]).await;
+        assert_eq!(batch.gone, [THREAD, C1_DAY]);
+    }
 
     #[test]
     fn errors_are_typed_and_cursors_round_trip() {

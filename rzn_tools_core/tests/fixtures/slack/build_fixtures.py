@@ -46,8 +46,8 @@ def auth():
                                   team_id=TEAM, user_id="U00RZNBOT", bot_id="B00RZN"))
 
 
-def conv_list(channels, types="public_channel,private_channel"):
-    return ex("conversations.list", {"types": types, "exclude_archived": "true", "limit": "200"},
+def conv_list(channels, types="public_channel,private_channel", archived=True):
+    return ex("conversations.list", {"types": types, "exclude_archived": str(not archived).lower(), "limit": "200"},
               ok(channels=channels, response_metadata={"next_cursor": ""}))
 
 
@@ -133,6 +133,9 @@ write("delta", float(DEC03 + 86400), [
     history("C02PRIVATE", [DELETED, S1], oldest=OLDEST),
     info(SECRET),
     replies("C02PRIVATE", S2["ts"], None) | {"body": {"ok": False, "error": "thread_not_found"}},
+    # The channel is readable at that place and the root is not there: deleted, not hidden.
+    ex("conversations.history", {"channel": "C02PRIVATE", "latest": S2["ts"], "inclusive": "true", "limit": "1"},
+       ok(messages=[S1], has_more=False)),
 ])
 
 # Permissions changed, content did not: #general made private, #secret-proj made public, and a
@@ -161,7 +164,7 @@ def user(uid, email, name, **extra):
 
 PRIVATE_TYPES = "private_channel"
 write("principals_before", float(DEC03), [
-    auth(), conv_list([SECRET], PRIVATE_TYPES),
+    auth(), conv_list([SECRET], PRIVATE_TYPES, archived=False),
     members("C02PRIVATE", ["U01ALICE", "U03CAROL"]),
     user("U01ALICE", "alice@example.com", "Alice"),
     user("U03CAROL", "carol@example.com", "Carol"),
@@ -169,7 +172,7 @@ write("principals_before", float(DEC03), [
 # Dan and Eve joined (widened) and share one email (ambiguous: neither keeps it); Carol left
 # (narrowed); a bot member is no reader.
 write("principals_after", float(DEC03 + 86400), [
-    auth(), conv_list([SECRET], PRIVATE_TYPES),
+    auth(), conv_list([SECRET], PRIVATE_TYPES, archived=False),
     members("C02PRIVATE", ["U01ALICE", "U04DAN", "U05EVE", "U09BOT"]),
     user("U01ALICE", "alice@example.com", "Alice"),
     user("U04DAN", "shared@example.com", "Dan"),

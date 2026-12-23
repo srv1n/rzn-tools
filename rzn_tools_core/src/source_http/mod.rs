@@ -18,9 +18,11 @@ pub use replay::{fixture_problems, scrub, Exchange, Recording};
 
 use crate::error::ConnectorError;
 use crate::http::HttpClient;
-use crate::item::{GetError, GetErrorClass, RateHint};
+use crate::item::{GetError, GetErrorClass, Item, ItemsPage, Listing, RateHint, StopReason};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -259,12 +261,58 @@ pub fn is_gone(error: &GetError) -> bool {
     error.code.as_deref() == Some(GONE)
 }
 
-/// A typed failure as a tool error, for a list call (whose page fails whole).
+/// The page that ends a listing on a provider failure, with what this call read before it:
+/// `auth` for a refused credential, else `error` with the typed failure.
+pub fn failed_page(items: Vec<Item>, listing: Listing, error: GetError) -> ItemsPage {
+    if error.code.as_deref() == Some(AUTH_FAILED) {
+        ItemsPage::stopped(items, listing, StopReason::Auth)
+    } else {
+        ItemsPage::failed(items, listing, error)
+    }
+}
+
+/// The parts of a listing's scope (channels, folders) that it could not read whole, by id. Kept
+/// in the cursor. One bad part never costs the others, and never reads as deleted: with any
+/// here, the listing ends partial.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Unread(BTreeMap<String, GetError>);
+
+impl Unread {
+    /// Whether a failure is one part's own. A refused credential, a rate limit or an outage
+    /// concerns the whole listing and ends it.
+    pub fn is_part(error: &GetError) -> bool {
+        error.class == GetErrorClass::Permanent && error.code.as_deref() != Some(AUTH_FAILED)
+    }
+
+    pub fn add(&mut self, part: &str, error: GetError) {
+        tracing::warn!(part, %error, "a listing could not read part of its scope");
+        self.0.entry(part.to_string()).or_insert(error);
+    }
+
+    /// The last page of a listing over `parts` parts: `exhausted` when all were read whole,
+    /// `limit` when some were not, the first failure when none was.
+    pub fn end(self, items: Vec<Item>, listing: Listing, parts: usize) -> ItemsPage {
+        let unread = self.0.len();
+        match self.0.into_values().next() {
+            None => ItemsPage::new(items, None, listing),
+            Some(error) if unread >= parts => failed_page(items, listing, error),
+            Some(_) => ItemsPage::stopped(items, listing, StopReason::Limit),
+        }
+    }
+}
+
+/// A typed failure as a tool error, for a tool whose answer has no place for one.
 pub fn into_connector_error(error: GetError) -> ConnectorError {
     match error.code.as_deref() {
         Some(AUTH_FAILED) => ConnectorError::Authentication(error.to_string()),
         _ => ConnectorError::Other(error.to_string()),
     }
+}
+
+/// A caller's own mistake in a list call (a foreign cursor, a missing scope). What the provider
+/// refused is a page instead ([`failed_page`]).
+pub fn bad_argument(error: GetError) -> ConnectorError {
+    ConnectorError::InvalidParams(error.message.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -339,6 +387,28 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn a_listing_ends_by_what_it_could_not_read() {
+        let refused = || failure(GetErrorClass::Permanent, Some("not_in_channel"), "m".into());
+        let auth = failure(GetErrorClass::Permanent, Some(AUTH_FAILED), "m".into());
+        let outage = failure(GetErrorClass::Transient, None, "m".into());
+        assert!(Unread::is_part(&refused()));
+        assert!(!Unread::is_part(&auth) && !Unread::is_part(&outage));
+        let end = |unread: &[&str], parts| {
+            let mut all = Unread::default();
+            unread.iter().for_each(|part| all.add(part, refused()));
+            let page = all.end(Vec::new(), Listing::Full, parts);
+            page.check().unwrap();
+            page.stop_reason
+        };
+        assert_eq!(end(&[], 2), StopReason::Exhausted);
+        assert_eq!(end(&["a", "a"], 2), StopReason::Limit);
+        assert_eq!(end(&["a", "b"], 2), StopReason::Error);
+        let page = failed_page(Vec::new(), Listing::Full, auth);
+        page.check().unwrap();
+        assert_eq!(page.stop_reason, StopReason::Auth);
     }
 
     #[test]

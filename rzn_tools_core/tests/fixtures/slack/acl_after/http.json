@@ -23,7 +23,7 @@
       "url": "https://slack.com/api/conversations.list",
       "query": {
         "types": "public_channel,private_channel",
-        "exclude_archived": "true",
+        "exclude_archived": "false",
         "limit": "200"
       },
       "status": 200,
