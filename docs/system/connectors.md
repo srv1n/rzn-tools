@@ -164,8 +164,16 @@ Neither says what the app may no longer see, so absence and `gone` need proof:
   `limit`. No `state` is given, so the next listing starts from the same place until the permission
   is fixed or the scope names other channels.
 - **Get.** `gone` means the place answered and the item is not in it. Failed, never `gone`: Slack
-  `channel_not_found`, `not_in_channel` and `history_hidden`; Discord `guild_not_found`, a channel
-  without Read Message History and `message_content_hidden`.
+  `channel_not_found`, `not_in_channel` and `history_hidden`; Discord `guild_not_found`,
+  `channel_unsupported`, a channel without Read Message History, `message_content_hidden` and a 404
+  without Discord's own code for an unknown channel or message.
+- **Delta.** Slack names a `removed` key only once its message is seen to be missing from history: a
+  deleted root that has replies keeps its thread. A full walk names none. Discord names none.
+- **Broken answers.** A success without its list (`malformed_answer`, `transient`), more messages with
+  no cursor and a read that stops at its page bound before it finds anything (`read_cut_short`) are
+  never read as empty (`listed` and `cut_short` in `rzn_tools_core/src/source_http/mod.rs`).
+- **Free Slack plan.** Messages are hidden after 90 days, so the day that line passes through shrinks.
+  A get of it fails `history_hidden`, and the longer day read before stays.
 - **Message Content intent.** Without it Discord blanks every text. A blank message makes the source
   read `/applications/@me`; if the app lacks the intent, list and get fail `message_content_hidden`.
 - **Archives.** Archived Slack channels the app is still in are read. Archived private Discord threads

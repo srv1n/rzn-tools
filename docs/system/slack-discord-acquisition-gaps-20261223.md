@@ -26,7 +26,7 @@ Each row says how it was seen:
 - **read:** from the code and the provider's documentation only.
 
 The tables record what c05240a did. Rows marked **Fixed** were closed the same day (TAC-T-0008 and
-TAC-T-0009); each fix has a replay test that fails when the old behaviour is put back, and the current
+TAC-T-0009, then TAC-T-0013 and TAC-T-0014); each fix has a replay test that fails when the old behaviour is put back, and the current
 rules are in [connectors](connectors.md#what-slack-and-discord-prove).
 
 ## Slack
@@ -74,12 +74,20 @@ rules are in [connectors](connectors.md#what-slack-and-discord-prove).
   permission to view", Get Guild Channels), so a walk of a whole server can never prove an absence.
 - **A thread reopened while its channel's archive was being read** was in neither listing. A full walk
   now reads the active threads again at the end.
+- **A second reading of the delete paths** (TAC-T-0013, TAC-T-0014) found these, all in replay and all
+  fixed: a Slack `message_deleted` named the thread as removed although a deleted root keeps its
+  replies; in a full walk the same event made a page the platform refuses; a success without its
+  `messages`, `channels` or `threads` read as empty, so a named walk ended complete and a get answered
+  `gone`; Slack's `has_more` without a cursor ended complete; any 404 on the way to Discord, and a
+  channel of a kind the source does not read, answered `gone`; and a re-read of the day a free Slack
+  plan is hiding replaced the longer stored one.
 - **The refused login, live.** On 23 Dec 2026 a build of this change listed both providers' real API
   with no credential: both pages stopped `auth`.
 
-Still open: the rows marked **Gap**; `principals` cuts a Slack channel's members at 50 pages without
-saying so; and on a free Slack plan the oldest visible day shrinks as Slack hides its messages, so a
-re-read of that day replaces the longer stored one.
+Still open: the rows marked **Gap** (none of them deletes anything wrongly in replay); Slack
+`principals` cuts a channel's members at 50 pages without saying so, and leaves out archived private
+channels, so what is listed from one has no readers; and on a free Slack plan the day the 90-day line
+passes through is not indexed when a source first reads it.
 
 ## What the backend adds
 
