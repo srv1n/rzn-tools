@@ -12,8 +12,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-20T16:23:52Z"
-updated_at: "2026-12-23T06:22:59Z"
-state_rev: "sha256:aa52d9ebed3f7276d9fed517d5d8b8c9347d698921506fea703b51f70faa2bea"
+updated_at: "2026-12-23T07:17:30Z"
+state_rev: "sha256:1f4fe248f09992ee3d518f67eca2405817894fb844bb20463e59db21408ba6c4"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -65,3 +65,4 @@ TBD.
 | [[TAC-T-0008]] |  | 2026-12-23T06:22:58Z |
 | [[TAC-T-0009]] |  | 2026-12-23T06:22:58Z |
 | [[TAC-T-0010]] |  | 2026-12-23T06:22:59Z |
+| [[TAC-T-0011]] |  | 2026-12-23T07:17:30Z |
