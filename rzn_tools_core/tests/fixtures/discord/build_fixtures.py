@@ -105,6 +105,16 @@ def archived(channel, threads=()):
               {"threads": list(threads), "members": [], "has_more": False})
 
 
+def private(channel, moderator):
+    # Every archived private thread for a moderator; else a 403, and only the bot's own.
+    route = f"/channels/{channel}/threads/archived/private"
+    if moderator:
+        return [ex(route, {"limit": "100"}, {"threads": [], "members": [], "has_more": False})]
+    return [ex(route, {"limit": "100"}, {"message": "Missing Permissions", "code": 50013}, status=403),
+            ex(f"/channels/{channel}/users/@me/threads/archived/private", {"limit": "100"},
+               {"threads": [], "members": [], "has_more": False})]
+
+
 def write(name, recorded_at, exchanges):
     os.makedirs(name, exist_ok=True)
     rec = {"recorded_at": recorded_at, "hand_built": True, "note": NOTE, "exchanges": exchanges}
@@ -140,10 +150,11 @@ SECRET_HISTORY = [S2, S1]
 
 
 def list_run(roles_ex, channels_ex, threads, general_hist, secret_hist, partner_hist=None, after="0"):
-    out = [roles_ex, channels_ex, active(threads), archived(GENERAL), history(GENERAL, general_hist, after),
-           archived(SECRET), history(SECRET, secret_hist, after)]
+    out = [roles_ex, channels_ex, active(threads),
+           archived(GENERAL), *private(GENERAL, True), history(GENERAL, general_hist, after),
+           archived(SECRET), *private(SECRET, False), history(SECRET, secret_hist, after)]
     if partner_hist is not None:
-        out += [archived(PARTNER), history(PARTNER, partner_hist, after)]
+        out += [archived(PARTNER), *private(PARTNER, False), history(PARTNER, partner_hist, after)]
     return out
 
 

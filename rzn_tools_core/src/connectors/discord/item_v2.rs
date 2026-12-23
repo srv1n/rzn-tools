@@ -112,6 +112,11 @@ impl Channel {
         })
     }
 
+    /// Whether the channel can hold private threads: text channels only.
+    pub fn has_private_threads(&self) -> bool {
+        self.kind == TEXT
+    }
+
     /// Whether the channel has a message history (a forum has only threads).
     pub fn has_history(&self) -> bool {
         matches!(self.kind, TEXT | ANNOUNCEMENT)
@@ -304,6 +309,50 @@ pub(super) fn is_message(message: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
     matches!(kind, 0 | 19) && (has_text || has_files)
+}
+
+/// A default message or reply that shows nothing at all. An app without the Message Content
+/// intent gets every message so (https://docs.discord.com/developers/resources/message): content,
+/// embeds, attachments and components empty, poll left out.
+pub(super) fn is_blank(message: &Value) -> bool {
+    let kind = message.get("type").and_then(Value::as_u64).unwrap_or(0);
+    let shown = |key: &str| match message.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(values)) => !values.is_empty(),
+        Some(_) => true,
+    };
+    matches!(kind, 0 | 19)
+        && text_of(message, "content").is_none()
+        && ![
+            "attachments",
+            "embeds",
+            "components",
+            "sticker_items",
+            "poll",
+            "message_snapshots",
+        ]
+        .into_iter()
+        .any(shown)
+}
+
+/// Whether an application (`GET /applications/@me`) may read message text: the
+/// `GATEWAY_MESSAGE_CONTENT` flag, or its `_LIMITED` form for an app in under 100 servers
+/// (https://docs.discord.com/developers/resources/application).
+pub(super) fn reads_content(application: &Value) -> bool {
+    let flags = application
+        .get("flags")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    flags & (1 << 18 | 1 << 19) != 0
+}
+
+/// When a thread's archive status last changed, in Unix milliseconds.
+pub(super) fn archive_change_ms(thread: &Value) -> Option<i64> {
+    thread
+        .pointer("/thread_metadata/archive_timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.timestamp_millis())
 }
 
 /// A message that belongs to its day: conversation that is not the start of a thread.
@@ -650,8 +699,8 @@ fn kind(kind: &str, identity: &str, recheck_interval_s: u64) -> KindDescription 
             provider: Some("discord".into()),
             scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
         }),
-        // Discord reports no deletions: a deleted message changes its item's marker and a
-        // deleted thread or empty day is absent from the weekly full listing.
+        // Discord reports no deletions: a deleted message changes its item's marker, and a
+        // deleted thread or empty day answers `gone` or is absent from a full listing.
         delta: Some(DeltaHint { deletes: false }),
         recheck_interval_s: Some(recheck_interval_s),
         rate: Some(RATE),

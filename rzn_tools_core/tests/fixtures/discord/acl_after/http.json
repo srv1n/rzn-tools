@@ -143,6 +143,19 @@
     },
     {
       "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000011/threads/archived/private",
+      "query": {
+        "limit": "100"
+      },
+      "status": 200,
+      "body": {
+        "threads": [],
+        "members": [],
+        "has_more": false
+      }
+    },
+    {
+      "method": "GET",
       "url": "https://discord.com/api/v10/channels/900000000000000011/messages",
       "query": {
         "limit": "100",
@@ -265,6 +278,31 @@
     },
     {
       "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000012/threads/archived/private",
+      "query": {
+        "limit": "100"
+      },
+      "status": 403,
+      "body": {
+        "message": "Missing Permissions",
+        "code": 50013
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000012/users/@me/threads/archived/private",
+      "query": {
+        "limit": "100"
+      },
+      "status": 200,
+      "body": {
+        "threads": [],
+        "members": [],
+        "has_more": false
+      }
+    },
+    {
+      "method": "GET",
       "url": "https://discord.com/api/v10/channels/900000000000000012/messages",
       "query": {
         "limit": "100",
@@ -315,6 +353,31 @@
     {
       "method": "GET",
       "url": "https://discord.com/api/v10/channels/900000000000000013/threads/archived/public",
+      "query": {
+        "limit": "100"
+      },
+      "status": 200,
+      "body": {
+        "threads": [],
+        "members": [],
+        "has_more": false
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000013/threads/archived/private",
+      "query": {
+        "limit": "100"
+      },
+      "status": 403,
+      "body": {
+        "message": "Missing Permissions",
+        "code": 50013
+      }
+    },
+    {
+      "method": "GET",
+      "url": "https://discord.com/api/v10/channels/900000000000000013/users/@me/threads/archived/private",
       "query": {
         "limit": "100"
       },

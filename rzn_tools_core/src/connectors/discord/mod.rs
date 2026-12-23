@@ -16,7 +16,7 @@ use crate::auth::AuthDetails;
 use crate::capabilities::{ConnectorConfigSchema, Field, FieldType};
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
-use crate::source_http::{failure, into_connector_error, SourceHttp};
+use crate::source_http::{bad_argument, failure, into_connector_error, SourceHttp};
 use crate::utils::{structured_result, structured_result_with_text};
 use crate::Connector;
 use source::{Source, API};
@@ -107,13 +107,10 @@ impl DiscordConnector {
             token: token.as_deref(),
         };
         match name {
-            "list" => structured_result(&source.list(args).await.map_err(into_connector_error)?),
-            "principals" => structured_result(
-                &source
-                    .principals(args)
-                    .await
-                    .map_err(into_connector_error)?,
-            ),
+            "list" => structured_result(&source.list(args).await.map_err(bad_argument)?),
+            "principals" => {
+                structured_result(&source.principals(args).await.map_err(bad_argument)?)
+            }
             _ => {
                 let keys = source::get_keys(args);
                 if keys.is_empty() || keys.len() > source::GET_BATCH_MAX as usize {
@@ -183,10 +180,10 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "list",
-            "One page of a server's items as rzn.items/v2 entries: a thread per thread channel or forum post, a channel_day per text channel and UTC day of messages outside threads. With since (Unix seconds, the last page's state) only the last 7 days' changes.",
+            "One page of a server's items as rzn.items/v2 entries: a thread per thread channel or forum post, a channel_day per text channel and UTC day of messages outside threads. With since (Unix seconds, the last page's state) only the last 7 days' changes. stop_reason limit means a channel could not be read whole.",
             json!({"type": "object", "properties": {
                 "guild_id": id("server"),
-                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel ids; all the bot can view when absent"},
+                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel ids; all the bot can view when absent. Only a listing that names them, by a bot with Manage Threads, is full: a key missing from it was deleted"},
                 "since": {"type": "string"},
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer"}
