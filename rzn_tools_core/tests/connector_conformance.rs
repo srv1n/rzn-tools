@@ -96,6 +96,7 @@ const REGISTERED: &[&str] = &[
     "slack",
     "web",
     "youtube",
+    // new-connector: registered
 ];
 
 /// Fixtures the described checks do not read yet, and why.
@@ -156,11 +157,38 @@ fn every_described_family_is_registered() {
     .expect("this file");
     for name in REGISTERED {
         assert!(
-            this_file.contains(&format!("\"{name}\", {name}"))
-                || this_file.contains(&format!("\"{name}\",\n    {name},")),
+            this_file.contains(&format!("\", {name})"))
+                || this_file.contains(&format!("\",\n    {name},")),
             "{name} is listed but has no conformance run"
         );
     }
+}
+
+/// `make new-connector` writes next to marker lines. Losing one breaks it, so it fails here.
+#[test]
+fn the_scaffold_finds_its_places() {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = std::fs::read_to_string(core.join("../scripts/new_connector.sh")).expect("script");
+    let places = ["tests/connector_conformance.rs", "src/connectors/mod.rs"]
+        .map(|file| std::fs::read_to_string(core.join(file)).expect("a file the script edits"));
+    let mut markers = 0;
+    for line in script.lines().filter(|line| line.starts_with("edit(")) {
+        let Some(marker) = line
+            .split('"')
+            .find(|part| part.trim_start().starts_with("// new-connector: "))
+        else {
+            continue;
+        };
+        let marker = marker.trim_end_matches("\\n");
+        markers += 1;
+        assert!(
+            places
+                .iter()
+                .any(|text| text.lines().any(|line| line == marker)),
+            "scripts/new_connector.sh looks for {marker:?}, which no file has"
+        );
+    }
+    assert!(markers >= 3, "found only {markers} markers in the script");
 }
 
 /// C1: every kind says how long its listing marker may be trusted.

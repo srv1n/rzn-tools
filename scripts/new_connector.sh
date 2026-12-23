@@ -214,8 +214,7 @@ edit(f"{core}/src/connectors/mod.rs", "        // new-connector: replay\n",
      f'        #[cfg(feature = "{feature}")]\n        "{name}" => Some({name}::{typ}::replay(http).map(|c| Box::new(c) as Box<dyn crate::Connector>)),\n', before=True)
 edit(f"{core}/src/lib.rs", "\n    #[cfg(feature = \"slack\")]\n",
      f'\n    #[cfg(feature = "{feature}")]\n    register_async!(connectors::{name}::{typ}::new(auth::AuthDetails::new()).await);\n', before=True)
-edit(f"{core}/tests/connector_conformance.rs", "        // new-connector: feature\n",
-     f'        feature = "{feature}",\n', before=True)
+edit(f"{core}/tests/connector_conformance.rs", "    // new-connector: registered\n", f'    "{name}",\n', before=True)
 edit(f"{core}/tests/connector_conformance.rs", "// new-connector: conformance\n",
      f'conformance!("{feature}", {name});\n', before=True)
 PY
