@@ -4,7 +4,7 @@ use crate::ingest::{self, OutputFormat};
 use crate::item::{
     shared_item_fields, AuthHint, AuthKind, ChangeType, Description, FieldDescription, FieldType,
     GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing, Party, Shape,
-    StopReason,
+    StopReason, DAY_S,
 };
 use crate::utils::structured_result_with_text;
 use crate::{auth::AuthDetails, Connector};
@@ -338,6 +338,9 @@ fn description() -> Description {
                 scopes: Vec::new(),
             }),
             delta: None,
+            // Every listing carries whole entries, so one feed request rechecks all of them; an
+            // RSS 2.0 correction has no marker and is found only by comparing the content.
+            recheck_interval_s: Some(DAY_S),
             rate: None,
             acl: Some(crate::item::AclScope::None),
         }],

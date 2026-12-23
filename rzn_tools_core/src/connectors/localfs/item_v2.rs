@@ -16,7 +16,7 @@ use crate::ingest;
 use crate::item::{
     shared_item_fields, AclScope, AuthHint, AuthKind, ChangeType, Description, DocumentRef,
     FieldDescription, FieldType, GetError, GetErrorClass, Item, ItemsBatch, ItemsPage,
-    KindDescription, Listing, Party, Shape,
+    KindDescription, Listing, Party, Shape, DAY_S,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rmcp::model::Tool;
@@ -320,6 +320,9 @@ pub(super) fn description() -> Description {
                 scopes: Vec::new(),
             }),
             delta: None,
+            // The marker is `size:mtime`: it misses only a rewrite that keeps both, as a sync or
+            // archive tool that restores times can. The recheck hashes the whole folder.
+            recheck_interval_s: Some(30 * DAY_S),
             rate: None,
             acl: Some(AclScope::None),
         }],

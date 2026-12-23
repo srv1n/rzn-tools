@@ -17,7 +17,7 @@
 use crate::item::{
     shared_item_fields, Acl, AclScope, Attachment, AuthHint, AuthKind, Block, ChangeType,
     DeltaHint, Description, FieldDescription, FieldType, Item, KindDescription, Listing, Party,
-    Principal, PrincipalKind, RateHint, Shape,
+    Principal, PrincipalKind, RateHint, Shape, DAY_S,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -627,7 +627,7 @@ pub(super) fn day_item(
     Some(head_from_blocks(item, blocks))
 }
 
-fn kind(kind: &str, identity: &str) -> KindDescription {
+fn kind(kind: &str, identity: &str, recheck_interval_s: u64) -> KindDescription {
     let mut fields = shared_item_fields();
     fields.extend([
         FieldDescription::passage("mentions", FieldType::String).list(),
@@ -653,6 +653,7 @@ fn kind(kind: &str, identity: &str) -> KindDescription {
         // Discord reports no deletions: a deleted message changes its item's marker and a
         // deleted thread or empty day is absent from the weekly full listing.
         delta: Some(DeltaHint { deletes: false }),
+        recheck_interval_s: Some(recheck_interval_s),
         rate: Some(RATE),
         acl: Some(AclScope::Container),
     }
@@ -662,8 +663,16 @@ pub(super) fn description() -> Description {
     Description::new(
         "discord",
         vec![
-            kind(THREAD, "discord:<guild>:thread:<thread id>"),
-            kind(DAY, "discord:<guild>:<channel>:day:<YYYY-MM-DD>"),
+            // The marker is the message count and the last message id: no edit ever moves it, the
+            // starter message's included, so the re-read is the only thing that finds one.
+            kind(THREAD, "discord:<guild>:thread:<thread id>", DAY_S),
+            // The marker counts the day's messages and names the latest edit, so it shows every
+            // change of text; a removed attachment or a renamed author is what is left.
+            kind(
+                DAY,
+                "discord:<guild>:<channel>:day:<YYYY-MM-DD>",
+                30 * DAY_S,
+            ),
         ],
     )
 }

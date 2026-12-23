@@ -11,7 +11,7 @@
 use crate::item::{
     shared_item_fields, Acl, AclScope, Attachment, AuthHint, AuthKind, Block, ChangeType,
     DeltaHint, Description, FieldDescription, FieldType, Item, KindDescription, Listing, Party,
-    Principal, PrincipalKind, RateHint, Shape,
+    Principal, PrincipalKind, RateHint, Shape, DAY_S,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use regex::Regex;
@@ -457,7 +457,7 @@ pub(super) fn ts_order(a: &str, b: &str) -> std::cmp::Ordering {
     parse(a).cmp(&parse(b))
 }
 
-fn kind(kind: &str, identity: &str) -> KindDescription {
+fn kind(kind: &str, identity: &str, recheck_interval_s: u64) -> KindDescription {
     let mut fields = shared_item_fields();
     fields.extend([
         FieldDescription::passage("mentions", FieldType::String).list(),
@@ -481,6 +481,7 @@ fn kind(kind: &str, identity: &str) -> KindDescription {
             scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
         }),
         delta: Some(DeltaHint { deletes: true }),
+        recheck_interval_s: Some(recheck_interval_s),
         rate: Some(RATE),
         acl: Some(AclScope::Container),
     }
@@ -490,8 +491,12 @@ pub(super) fn description() -> Description {
     Description::new(
         "slack",
         vec![
-            kind(THREAD, "slack:<team>:<channel>:thread:<root ts>"),
-            kind(DAY, "slack:<team>:<channel>:day:<YYYY-MM-DD>"),
+            // The marker shows replies and an edited root, not an edited reply. A re-read is a
+            // call per thread at 50 a minute: 10,000 threads take 3.3 hours of the quota.
+            kind(THREAD, "slack:<team>:<channel>:thread:<root ts>", 7 * DAY_S),
+            // The marker counts the day's messages and names the latest edit, so it shows every
+            // change of text; a removed file or a renamed author is what is left.
+            kind(DAY, "slack:<team>:<channel>:day:<YYYY-MM-DD>", 30 * DAY_S),
         ],
     )
 }

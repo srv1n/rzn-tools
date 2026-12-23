@@ -7,6 +7,7 @@ use super::{AlgoliaSearchResponse, HnFetchError};
 use crate::item::{
     AclScope, AuthHint, AuthKind, Block, ChangeType, Description, FieldDescription, FieldType,
     GetError, GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing, Party, Shape,
+    DAY_S,
 };
 use crate::utils::html_to_text;
 use serde_json::json;
@@ -253,6 +254,9 @@ pub(super) fn description() -> Description {
                 scopes: Vec::new(),
             }),
             delta: None,
+            // New comments move the count; an edited comment or title, or one comment deleted
+            // and one added, does not. A re-read is one request per thread.
+            recheck_interval_s: Some(DAY_S),
             rate: None,
             acl: Some(AclScope::None),
         }],

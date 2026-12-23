@@ -8,7 +8,7 @@ use super::{
 use crate::item::{
     shared_item_fields, At, Block, ChangeType, Description, FieldDescription, FieldType, GetError,
     GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, Listing, Party, StopReason,
-    Truncated,
+    Truncated, DAY_S,
 };
 use serde_json::json;
 
@@ -303,6 +303,9 @@ pub(super) fn description() -> Description {
                 scopes: Vec::new(),
             }),
             delta: None,
+            // No `edited`, so a video with its transcript is not read again; this bounds the wait
+            // for a video still owed its captions. YouTube blocks an address that reads often.
+            recheck_interval_s: Some(30 * DAY_S),
             rate: None,
             acl: Some(crate::item::AclScope::None),
         }],

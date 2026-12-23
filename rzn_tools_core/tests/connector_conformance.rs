@@ -23,7 +23,7 @@ use rmcp::model::CallToolRequestParam;
 use rzn_tools_core::connectors::replay_connector;
 use rzn_tools_core::item::{
     description_schema, get_answer_from_value, item_schema, items_page_from_value, AclScope,
-    Description, GetErrorClass, Item, ItemsBatch, ItemsPage, PrincipalKind, Shape,
+    Description, GetErrorClass, Item, ItemsBatch, ItemsPage, KindDescription, PrincipalKind, Shape,
 };
 use rzn_tools_core::source_http::{fixture_problems, Recording, SourceHttp};
 use serde_json::{json, Map, Value};
@@ -163,6 +163,15 @@ fn every_described_family_is_registered() {
     }
 }
 
+/// C1: every kind says how long its listing marker may be trusted.
+fn check_recheck(name: &str, kind: &KindDescription) {
+    assert!(
+        kind.recheck_interval_s.is_some_and(|seconds| seconds > 0),
+        "C1 {name}: kind {} declares no recheck interval",
+        kind.kind
+    );
+}
+
 async fn describe_of(connector: &dyn rzn_tools_core::Connector) -> Value {
     connector
         .call_tool(CallToolRequestParam {
@@ -221,6 +230,7 @@ async fn run_described(name: &str, connector: &dyn rzn_tools_core::Connector) {
             kind.kind
         );
         assert!(kind.get_batch_max >= 1, "C1 {name}: get_batch_max");
+        check_recheck(name, kind);
         for bound in [&kind.list_tool, &kind.get_tool] {
             let schema = serde_json::to_string(&*tool(bound).input_schema).unwrap();
             assert!(
@@ -611,6 +621,7 @@ async fn run(name: &str) {
             "C1: kind {} declares no change types",
             kind.kind
         );
+        check_recheck(name, kind);
         kinds.insert(kind.kind.clone(), (shape, acl));
     }
 

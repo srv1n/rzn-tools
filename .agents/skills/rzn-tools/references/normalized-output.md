@@ -14,7 +14,8 @@ Use this when a connector feeds an index, or when reviewing `output_format=item_
   rest when the listing has it), `next_cursor`, and `listing` (`full` when the pages name everything in
   scope, `feed` otherwise; when in doubt, `feed`).
 - A `describe` tool returns `rzn.describe/v2`: per item kind, the identity rule, listing type, scopes,
-  list and get tools, and every field with `of` (item or passage), `type`, `list`, `changes`.
+  list and get tools, every field with `of` (item or passage), `type`, `list`, `changes`, and
+  `recheck_interval_s`: how long an unchanged marker may be trusted before the item is read again.
 
 ## Rules
 

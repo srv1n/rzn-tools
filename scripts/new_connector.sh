@@ -39,7 +39,7 @@ cat > "$dir/item_v2.rs" <<EOF
 
 use crate::item::{
     shared_item_fields, Acl, AclScope, AuthHint, AuthKind, ChangeType, Description, Item,
-    KindDescription, Listing, Shape,
+    KindDescription, Listing, Shape, DAY_S,
 };
 use serde_json::Value;
 
@@ -71,6 +71,8 @@ pub(super) fn description() -> Description {
             shape: Some(Shape::$Shape),
             auth: Some(AuthHint { kind: $auth, provider: $prov, scopes: Vec::new() }),
             delta: None,
+            // TODO: how long the marker may be trusted: what change does it miss?
+            recheck_interval_s: Some(DAY_S),
             rate: None,
             acl: Some(AclScope::Item),
         }],

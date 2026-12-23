@@ -79,12 +79,33 @@ Each has a `describe` tool (`rzn.describe/v2`) whose `list_tool` and `get_tool` 
   `retry_after_s` from `Retry-After`, 408, 5xx and transport failures are `transient`, other
   4xx are `permanent`.
 
+### Recheck intervals
+
+A listing marker is a hint: some changes do not move it. `describe` therefore gives every kind a
+`recheck_interval_s`, the longest an item should go without a read while its listing shows no change.
+The index picks the moment; a kind that leaves the field out gets the index's default. The value is
+short where the marker misses edits and long where it shows them:
+
+| Kind | Interval | What the listing misses, and the cost of a re-read |
+| --- | --- | --- |
+| `hackernews` `thread` | 1 day | The comment count misses an edited comment or title, and one comment deleted with one added. One request per thread. |
+| `rss` `entry` | 1 day | An RSS 2.0 entry has no marker, so a correction shows only in the content. Listings carry whole entries: one request rechecks the feed. |
+| `web` `page` | 1 day | Everything: `lastmod` is only a date hint. The re-read sends the last validators, so an unchanged page is a 304. |
+| `discord` `thread` | 1 day | Every edit, the starter message's included, and a renamed thread. About four requests per thread, at 300 a minute. |
+| `slack` `thread` | 7 days | An edited reply. At least one request per thread at 50 a minute, so 10,000 threads take 3.3 hours of the quota. |
+| `slack` and `discord` `channel_day` | 30 days | Only a removed file, a renamed author or a reaction: the marker counts the messages and names the latest edit. |
+| `localfs` `file` | 30 days | A rewrite that keeps both size and modified time. The recheck hashes the file. |
+| `youtube` `video` | 30 days | A new title or regenerated captions. The kind declares no `edited`, so a video with its transcript is not read again for either; the value bounds the wait for captions still owed. |
+
+The other connectors have no `describe`, so they have no interval. Conformance C1 fails a described
+kind without one.
+
 ## Kit connectors
 
 A source connector is a thin mapping on the connector kit (backend
 `docs/plans/source-network/connector-kit-spec.md`):
 
-- `describe` declares per kind `shape`, `auth`, `delta`, `rate` and `acl`; a list page may carry
+- `describe` declares per kind `shape`, `auth`, `delta`, `recheck_interval_s`, `rate` and `acl`; a list page may carry
   `mode: delta`, `removed` and, on its last page, `state`; an item may carry `acl` (the source's
   own users and groups, or `unreadable`). All optional (`rzn_tools_core/src/item/kit.rs`).
 - Every request goes through `SourceHttp` (`rzn_tools_core/src/source_http/`): paced per host and
@@ -94,6 +115,9 @@ A source connector is a thin mapping on the connector kit (backend
 - Fixtures: `tests/fixtures/<name>/<scenario>/http.json`, recorded with `RZN_RECORD=<dir>` and
   scrubbed of tokens, emails and names; `tests/connector_conformance.rs` replays them and runs
   checks C1 to C9. `RZN_BLESS=1` rewrites the golden items.
+- `rzn_tools_core/tests/connector_live.rs` runs list, get, batch and delta on a real test account
+  (`--ignored`, tokens from the environment). Where Slack and Discord fall short of the standard:
+  [gaps, 23 Dec 2026](slack-discord-acquisition-gaps-20261223.md).
 - `make new-connector NAME=<name> SHAPE=<shape> PROVIDER=<provider>` writes the scaffold.
 - A connector with a `describe` tool that is not a kit connector (YouTube, Hacker News, RSS, web,
   localfs) has a `described!` line in the same file: C1, the page rules of C2, C5, C6, C7 and C9

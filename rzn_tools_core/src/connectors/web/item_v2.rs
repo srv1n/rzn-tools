@@ -7,7 +7,7 @@ use super::page::PageFields;
 use crate::error::ConnectorError;
 use crate::item::{
     rfc3339, shared_item_fields, ChangeType, Description, DocumentRef, FieldDescription, FieldType,
-    Item, ItemsPage, KindDescription, Listing, Party,
+    Item, ItemsPage, KindDescription, Listing, Party, DAY_S,
 };
 use crate::source_http::pace::Validators;
 use serde_json::json;
@@ -288,6 +288,9 @@ pub(super) fn description() -> Description {
                 scopes: Vec::new(),
             }),
             delta: None,
+            // No listing proves a page unchanged (`lastmod` is only a date hint), so the re-read
+            // is what finds an edit. It sends the last validators: an unchanged page is a 304.
+            recheck_interval_s: Some(DAY_S),
             rate: None,
             acl: Some(crate::item::AclScope::None),
         }],
