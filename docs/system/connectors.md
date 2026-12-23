@@ -112,6 +112,11 @@ A source connector is a thin mapping on the connector kit (backend
   credential, a token per call, one honoured `Retry-After` of at most 30 s, otherwise typed
   `rate_limited`, `auth_failed`, `gone`, `permanent` or `transient`. A connector never sleeps or
   retries.
+- What the source refuses during a list is a page, not a tool error: `auth` for a refused login,
+  `error` with `class`, `code` and `retry_after_s` for a rate limit or an outage (`failed_page`). A
+  part of the scope that cannot be read goes into `Unread` (`rzn_tools_core/src/source_http/mod.rs`):
+  the rest is still listed, the walk ends `limit`, or `error` when nothing was readable, and no
+  delta `state` is given. A bad cursor or a missing argument stays an invalid-parameters error.
 - Fixtures: `tests/fixtures/<name>/<scenario>/http.json`, recorded with `RZN_RECORD=<dir>` and
   scrubbed of tokens, emails and names; `tests/connector_conformance.rs` replays them and runs
   checks C1 to C9. `RZN_BLESS=1` rewrites the golden items.
@@ -126,6 +131,25 @@ A source connector is a thin mapping on the connector kit (backend
 - To check an installed binary against a checkout:
   `RZN_CLI_BIN=$(command -v rzn-tools) make test CARGO_ARGS="-p rzn_tools_core --features youtube,hackernews,rss --test connector_conformance -- --ignored"`.
   It fails when the binary's `describe` differs from the build's for any family.
+
+### What Slack and Discord prove
+
+Neither says what the app may no longer see, so absence and `gone` need proof:
+
+- **List.** A walk of everything the app can see is a `feed`: absence means nothing. A walk is `full`
+  only when it names its `channels` and all are found; on Discord the bot also needs Manage Threads
+  in them, because without it only the private threads it is in are visible (then it is a `feed`).
+- **Partial.** A named channel that is not there, a channel that refuses the read, archived threads
+  with no way on, Slack history hidden by a free plan and a channel list past 50 pages end the walk
+  `limit`. No `state` is given, so the next listing starts from the same place until the permission
+  is fixed or the scope names other channels.
+- **Get.** `gone` means the place answered and the item is not in it. Failed, never `gone`: Slack
+  `channel_not_found`, `not_in_channel` and `history_hidden`; Discord `guild_not_found`, a channel
+  without Read Message History and `message_content_hidden`.
+- **Message Content intent.** Without it Discord blanks every text. A blank message makes the source
+  read `/applications/@me`; if the app lacks the intent, list and get fail `message_content_hidden`.
+- **Archives.** Archived Slack channels the app is still in are read. Archived private Discord threads
+  are read: all of them for a moderator, else the bot's own.
 
 ## Build sets
 

@@ -240,8 +240,8 @@ async fn check(
         }
     };
     report.row(
-        "list: full walk ends complete",
-        end.complete && full.repeated == 0,
+        "list: a walk of the whole account ends `exhausted`",
+        end.stop_reason == StopReason::Exhausted && full.repeated == 0,
         format!(
             "{} pages, {} items, {} listed twice, stop_reason {}, {}",
             full.pages,
@@ -255,6 +255,30 @@ async fn check(
         "list: the last page carries the delta state",
         full.state.is_some(),
         if full.state.is_some() { "yes" } else { "no" },
+    );
+    // Only a listing that names its channels can prove an absence.
+    let channels: BTreeSet<String> = full
+        .items
+        .values()
+        .filter_map(|item| item.acl.as_ref()?.inherited_from.clone())
+        .collect();
+    let mut named = scope.clone();
+    named["channels"] = json!(channels);
+    let named = list(connector, &named).await;
+    let (created, edited) = diff(&markers(&named.items), &markers(&full.items));
+    report.row(
+        "list: a walk that names its channels is complete, with the same keys",
+        matches!(&named.end, Ok(end) if end.complete) && created.is_empty() && edited.is_empty(),
+        format!(
+            "{} channels named, {} items, {}, {} keys only without names",
+            channels.len(),
+            named.items.len(),
+            match &named.end {
+                Ok(end) => format!("complete {}, {}", end.complete, end.stop_reason.as_str()),
+                Err(error) => error.clone(),
+            },
+            created.len()
+        ),
     );
     let again = list(connector, &scope).await;
     let (created, edited) = diff(&markers(&full.items), &markers(&again.items));
