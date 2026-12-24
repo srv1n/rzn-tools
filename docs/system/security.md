@@ -19,6 +19,8 @@ Treat each connector as a direct path to its source. A tool can read private dat
 
 `rzn-tools setup` stores connector fields in `auth.json` under the operating system config directory. Unix systems set file mode `0600`. A save locks `auth.json.lock` and replaces the file whole, so two processes can save at once. If `auth.json` cannot be read, a save fails and leaves it as it is: repair it, or move it away to start again.
 
+X (`x`) replaces an expired OAuth 2.0 token by itself only when its refresh token came from `auth.json`: it saves the new pair there before using it. A host that supplies its own X tokens calls `refresh_oauth2` and saves the pair it returns.
+
 The file is plain JSON. It is not encrypted.
 
 Some connectors also read environment variables. The accepted names are connector-specific. Check the connector source or config schema.

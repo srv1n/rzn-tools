@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
+use crate::auth_store::{AuthStore, FileAuthStore};
 use crate::capabilities::{ConnectorConfigSchema, Field, FieldType};
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
@@ -51,6 +52,8 @@ struct OAuth2State {
     expires_at: Option<String>,
     scope: Option<String>,
     token_type: Option<String>,
+    /// A refreshed pair that the auth store has not taken yet.
+    unsaved: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +73,13 @@ pub struct XApiConnector {
     oauth2_scope: Option<String>,
     oauth2_token_type: Option<String>,
     oauth2_state: RwLock<OAuth2State>,
+    /// One refresh at a time: X may accept a refresh token only once.
+    refreshing: tokio::sync::Mutex<()>,
+    store: FileAuthStore,
+    /// Where the auth store holds this refresh token. `None` when a host or the environment gave
+    /// it: a new pair could not be saved there, so it is never refreshed without being asked.
+    store_key: Option<String>,
+    token_url: String,
     client_id: Option<String>,
     client_secret: Option<String>,
     redirect_uri: Option<String>,
@@ -144,6 +154,9 @@ impl XApiConnector {
             .or_else(|| std::env::var("X_API_BASE_URL").ok())
             .unwrap_or_else(|| "https://api.twitter.com/2".to_string());
 
+        let store = FileAuthStore::new_default();
+        let store_key = Self::find_store_key(&store, oauth2_refresh_token.as_ref());
+
         Ok(Self {
             client,
             bearer_token,
@@ -158,7 +171,12 @@ impl XApiConnector {
                 expires_at: oauth2_expires_at.clone(),
                 scope: oauth2_scope.clone(),
                 token_type: oauth2_token_type.clone(),
+                unsaved: false,
             }),
+            refreshing: tokio::sync::Mutex::new(()),
+            store,
+            store_key,
+            token_url: "https://api.x.com/2/oauth2/token".to_string(),
             client_id,
             client_secret,
             redirect_uri,
@@ -167,6 +185,13 @@ impl XApiConnector {
             oauth1_access_token,
             oauth1_access_token_secret,
             base_url,
+        })
+    }
+
+    fn find_store_key(store: &FileAuthStore, refresh_token: Option<&String>) -> Option<String> {
+        let refresh_token = refresh_token.filter(|token| !token.is_empty())?;
+        store.find_key("x", |details| {
+            details.get("oauth2_refresh_token") == Some(refresh_token)
         })
     }
 
@@ -423,6 +448,13 @@ impl XApiConnector {
         state.access_token.is_some() && !self.oauth2_expired()
     }
 
+    /// Whether an expired token can be replaced without the caller's help, and the new pair saved.
+    fn oauth2_refreshable(&self) -> bool {
+        self.store_key.is_some()
+            && self.client_id.is_some()
+            && self.oauth2_snapshot().refresh_token.is_some()
+    }
+
     fn oauth1_credentials(&self) -> Option<OAuth1Credentials> {
         Some(OAuth1Credentials {
             consumer_key: self.oauth1_consumer_key.clone()?,
@@ -461,6 +493,8 @@ impl XApiConnector {
                     Ok(XAuthMode::OAuth2)
                 } else if self.oauth1_credentials().is_some() {
                     Ok(XAuthMode::OAuth1)
+                } else if self.oauth2_refreshable() {
+                    Ok(XAuthMode::OAuth2)
                 } else {
                     Err(ConnectorError::Authentication(
                         "Missing credentials for X public read access. Configure bearer_token, oauth2_access_token, or oauth1_* credentials.".to_string(),
@@ -472,6 +506,8 @@ impl XApiConnector {
                     Ok(XAuthMode::OAuth2)
                 } else if self.oauth1_credentials().is_some() {
                     Ok(XAuthMode::OAuth1)
+                } else if self.oauth2_refreshable() {
+                    Ok(XAuthMode::OAuth2)
                 } else {
                     Err(ConnectorError::Authentication(
                         "Missing user-context credentials for X. Configure oauth2_access_token (preferred) or oauth1_* credentials.".to_string(),
@@ -504,7 +540,7 @@ impl XApiConnector {
                 }
             }
             XAuthMode::OAuth2 => {
-                if self.oauth2_available() {
+                if self.oauth2_available() || self.oauth2_refreshable() {
                     Ok(XAuthMode::OAuth2)
                 } else {
                     Err(ConnectorError::Authentication(
@@ -639,12 +675,7 @@ impl XApiConnector {
                 )?);
             }
             XAuthMode::OAuth2 => {
-                if self.oauth2_expired()
-                    && self.oauth2_snapshot().refresh_token.is_some()
-                    && self.client_id.is_some()
-                {
-                    let _ = self.refresh_oauth2_access_token().await?;
-                }
+                self.ensure_fresh_oauth2().await?;
                 let oauth2 = self.oauth2_snapshot();
                 request = request.headers(self.bearer_headers(
                     oauth2.access_token.as_deref().ok_or_else(|| {
@@ -790,7 +821,83 @@ impl XApiConnector {
             .ok_or_else(|| ConnectorError::Other("X /users/me returned no id".into()))
     }
 
+    /// Makes the access token usable: refreshes an expired one, once however many calls wait, and
+    /// saves the new pair before any of them uses it.
+    async fn ensure_fresh_oauth2(&self) -> Result<(), ConnectorError> {
+        if !self.oauth2_expired() && !self.oauth2_snapshot().unsaved {
+            return Ok(());
+        }
+        let _one = self.refreshing.lock().await;
+        if self.oauth2_snapshot().unsaved {
+            self.save_oauth2_state()?;
+        }
+        if self.oauth2_expired() && self.oauth2_refreshable() {
+            self.adopt_stored_oauth2();
+            if self.oauth2_expired() {
+                self.request_oauth2_refresh().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the stored pair when another process has refreshed it since this one read it.
+    fn adopt_stored_oauth2(&self) {
+        let Some(stored) = self.store_key.as_ref().and_then(|k| self.store.load(k)) else {
+            return;
+        };
+        let field = |name: &str| stored.get(name).cloned();
+        let refresh_token = field("oauth2_refresh_token");
+        if refresh_token.is_none() || refresh_token == self.oauth2_snapshot().refresh_token {
+            return;
+        }
+        self.write_oauth2_state(OAuth2State {
+            access_token: field("oauth2_access_token"),
+            refresh_token,
+            expires_at: field("oauth2_expires_at"),
+            scope: field("oauth2_scope"),
+            token_type: field("oauth2_token_type"),
+            unsaved: false,
+        });
+    }
+
+    /// Saves the tokens under the key they came from. A pair no store holds is the host's to save.
+    fn save_oauth2_state(&self) -> Result<(), ConnectorError> {
+        let mut state = self.oauth2_snapshot();
+        if let Some(key) = &self.store_key {
+            let mut fields = AuthDetails::new();
+            for (name, value) in [
+                ("oauth2_access_token", &state.access_token),
+                ("oauth2_refresh_token", &state.refresh_token),
+                ("oauth2_scope", &state.scope),
+                ("oauth2_token_type", &state.token_type),
+            ] {
+                if let Some(value) = value {
+                    fields.insert(name.to_string(), value.clone());
+                }
+            }
+            // Blank when X gave none, so that the old time does not stay.
+            let expires_at = state.expires_at.clone().unwrap_or_default();
+            fields.insert("oauth2_expires_at".to_string(), expires_at);
+            self.store.merge(key, &fields).map_err(|e| {
+                ConnectorError::Other(format!(
+                    "X gave new OAuth2 tokens, but they could not be saved: {e}"
+                ))
+            })?;
+        }
+        state.unsaved = false;
+        self.write_oauth2_state(state);
+        Ok(())
+    }
+
+    /// The `refresh_oauth2` tool: refreshes whether or not the token has expired.
     async fn refresh_oauth2_access_token(&self) -> Result<Value, ConnectorError> {
+        let _one = self.refreshing.lock().await;
+        self.adopt_stored_oauth2();
+        self.request_oauth2_refresh().await
+    }
+
+    /// One request to the token endpoint. Call it with `refreshing` held.
+    async fn request_oauth2_refresh(&self) -> Result<Value, ConnectorError> {
         let oauth2 = self.oauth2_snapshot();
         let refresh_token = oauth2.refresh_token.ok_or_else(|| {
             ConnectorError::Authentication(
@@ -801,7 +908,6 @@ impl XApiConnector {
             ConnectorError::Authentication("Missing client_id for X OAuth2 refresh".to_string())
         })?;
 
-        let token_url = "https://api.x.com/2/oauth2/token";
         let mut form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh_token),
@@ -815,19 +921,26 @@ impl XApiConnector {
 
         let response = self
             .client
-            .post(token_url)
+            .post(&self.token_url)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .form(&form)
             .send()
             .await
             .map_err(ConnectorError::HttpRequest)?;
         let status = response.status();
-        let payload: Value = response.json().await.map_err(ConnectorError::HttpRequest)?;
+        let body = response.text().await.map_err(ConnectorError::HttpRequest)?;
         if !status.is_success() {
-            return Err(ConnectorError::Authentication(format!(
-                "X OAuth2 refresh failed with HTTP {status}: {payload}"
-            )));
+            let message = format!("X OAuth2 refresh failed with HTTP {status}: {body}");
+            // Busy or broken, X has not refused the credentials.
+            return Err(if status.is_server_error() || status.as_u16() == 429 {
+                ConnectorError::Other(message)
+            } else {
+                ConnectorError::Authentication(message)
+            });
         }
+        let payload: Value = serde_json::from_str(&body).map_err(|e| {
+            ConnectorError::Other(format!("X OAuth2 refresh answer is not JSON: {e}"))
+        })?;
 
         let access_token = payload
             .get("access_token")
@@ -864,7 +977,9 @@ impl XApiConnector {
             expires_at: expires_at.clone(),
             scope: scope.clone(),
             token_type: token_type.clone(),
+            unsaved: true,
         });
+        self.save_oauth2_state()?;
 
         Ok(json!({
             "access_token": access_token,
@@ -1119,7 +1234,9 @@ impl Connector for XApiConnector {
             expires_at: self.oauth2_expires_at.clone(),
             scope: self.oauth2_scope.clone(),
             token_type: self.oauth2_token_type.clone(),
+            unsaved: false,
         });
+        self.store_key = Self::find_store_key(&self.store, self.oauth2_refresh_token.as_ref());
         self.client_id = details
             .get("client_id")
             .cloned()
@@ -1800,7 +1917,7 @@ the same time filtering as get_user_tweets.",
             Tool {
                 name: Cow::Borrowed("refresh_oauth2"),
                 title: None,
-                description: Some(Cow::Borrowed("Refresh the configured X OAuth2 access token using oauth2_refresh_token and client_id.")),
+                description: Some(Cow::Borrowed("Refresh the configured X OAuth2 access token using oauth2_refresh_token and client_id. Tokens that came from the local auth store are saved there; otherwise the caller must save the returned pair, because the old refresh token may no longer work.")),
                 input_schema: Arc::new(json!({
                     "type": "object",
                     "properties": {}
@@ -3292,6 +3409,205 @@ mod tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         XApiConnector::new(details).await.expect("connector")
+    }
+
+    /// Answers X's token endpoint and API on one local port. Each refresh token works once.
+    async fn serve_x(first: &str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (count, valid) = (
+            refreshes.clone(),
+            Arc::new(std::sync::Mutex::new(first.to_string())),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (count, valid) = (count.clone(), valid.clone());
+                tokio::spawn(async move {
+                    let mut request = String::new();
+                    let mut buffer = [0u8; 4096];
+                    // The form's last field is client_id, so the body has come when it has.
+                    while !(request.contains("client_id=client")
+                        || request.starts_with("GET") && request.contains("\r\n\r\n"))
+                    {
+                        match stream.read(&mut buffer).await {
+                            Ok(n) if n > 0 => {
+                                request.push_str(&String::from_utf8_lossy(&buffer[..n]))
+                            }
+                            _ => return,
+                        }
+                    }
+                    let (status, body) = if request.starts_with("POST /token") {
+                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                        // Long enough for a second caller to arrive.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let mut valid = valid.lock().unwrap();
+                        if request.contains(&format!("refresh_token={}&", *valid)) {
+                            *valid = format!("refresh-{n}");
+                            let body = json!({"access_token": format!("access-{n}"),
+                                "refresh_token": *valid, "expires_in": 7200, "token_type": "bearer"});
+                            ("200 OK", body.to_string())
+                        } else {
+                            ("400 Bad Request", r#"{"error":"invalid_request"}"#.into())
+                        }
+                    } else if request.contains("Bearer access-") {
+                        ("200 OK", r#"{"data":{"id":"7"}}"#.to_string())
+                    } else {
+                        ("401 Unauthorized", "{}".to_string())
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (url, refreshes)
+    }
+
+    struct StoreFile(std::path::PathBuf);
+
+    impl StoreFile {
+        /// A store whose `x::work` profile holds an expired token and `refresh_token`.
+        fn new(refresh_token: &str) -> Self {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("rzn-x-auth-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = Self(dir);
+            let details = [
+                ("oauth2_access_token", "spent"),
+                ("oauth2_refresh_token", refresh_token),
+                ("oauth2_expires_at", "1"),
+                ("client_id", "client"),
+                ("note", "kept"),
+            ];
+            let details = details.map(|(k, v)| (k.to_string(), v.to_string()));
+            file.store()
+                .save("x::work", &details.into_iter().collect())
+                .unwrap();
+            file
+        }
+
+        fn store(&self) -> FileAuthStore {
+            FileAuthStore::at(self.0.join("auth.json"))
+        }
+
+        /// A new connector, given what is stored.
+        async fn connector(&self, url: &str) -> XApiConnector {
+            let mut x = connector_with_auth(&[("base_url", url)]).await;
+            x.store = self.store();
+            x.token_url = format!("{url}/token");
+            let stored = self.store().load("x::work").unwrap();
+            x.set_auth_details(stored).await.unwrap();
+            x
+        }
+    }
+
+    impl Drop for StoreFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn me(x: &XApiConnector) -> Result<String, ConnectorError> {
+        x.authenticated_user_id(XAuthMode::Auto).await
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_with_an_expired_token_refresh_once() {
+        let (url, refreshes) = serve_x("first").await;
+        let file = StoreFile::new("first");
+        let x = file.connector(&url).await;
+        let (a, b) = tokio::join!(me(&x), me(&x));
+        assert_eq!((a.unwrap(), b.unwrap()), ("7".into(), "7".into()));
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_pair_is_stored_and_another_process_takes_it() {
+        let (url, refreshes) = serve_x("first").await;
+        let file = StoreFile::new("first");
+        let (x, other) = (file.connector(&url).await, file.connector(&url).await);
+        me(&x).await.unwrap();
+
+        let restarted = file.connector(&url).await;
+        let state = restarted.oauth2_snapshot();
+        assert_eq!(state.refresh_token.as_deref(), Some("refresh-1"));
+        assert!(!restarted.oauth2_expired());
+        let stored = file.store().load("x::work").unwrap();
+        assert_eq!(stored.get("note").map(String::as_str), Some("kept"));
+
+        // `other` still holds the spent pair, and must not send it.
+        me(&other).await.unwrap();
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_refresh_is_an_authentication_error() {
+        let (url, _) = serve_x("another").await;
+        let file = StoreFile::new("first");
+        let error = me(&file.connector(&url).await).await.unwrap_err();
+        assert!(
+            matches!(error, ConnectorError::Authentication(_)),
+            "{error}"
+        );
+        let stored = file.store().load("x::work").unwrap();
+        assert_eq!(
+            stored.get("oauth2_refresh_token").map(String::as_str),
+            Some("first")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pair_that_cannot_be_saved_is_not_used_until_it_is() {
+        let (url, refreshes) = serve_x("first").await;
+        let file = StoreFile::new("first");
+        let x = file.connector(&url).await;
+        let path = file.0.join("auth.json");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        for _ in 0..2 {
+            let error = me(&x).await.unwrap_err().to_string();
+            assert!(error.contains("could not be saved"), "{error}");
+        }
+        std::fs::write(&path, good).unwrap();
+        me(&x).await.unwrap();
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let stored = file.store().load("x::work").unwrap();
+        assert_eq!(
+            stored.get("oauth2_refresh_token").map(String::as_str),
+            Some("refresh-1")
+        );
+    }
+
+    /// A host's refresh token is the host's to spend: it could not learn the new one.
+    #[tokio::test]
+    async fn a_token_the_store_does_not_hold_is_refreshed_only_on_request() {
+        let (url, refreshes) = serve_x("hosts").await;
+        let file = StoreFile::new("first");
+        let mut x = file.connector(&url).await;
+        let hosts = [("oauth2_refresh_token", "hosts")];
+        let hosts = hosts.map(|(k, v)| (k.to_string(), v.to_string()));
+        x.set_auth_details(hosts.into_iter().collect())
+            .await
+            .unwrap();
+        assert!(matches!(
+            me(&x).await.unwrap_err(),
+            ConnectorError::Authentication(_)
+        ));
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let pair = x.refresh_oauth2_access_token().await.unwrap();
+        assert_eq!(pair["refresh_token"], "refresh-1");
+        me(&x).await.unwrap();
+        let stored = file.store().load("x::work").unwrap();
+        assert_eq!(
+            stored.get("oauth2_refresh_token").map(String::as_str),
+            Some("first")
+        );
     }
 
     #[tokio::test]

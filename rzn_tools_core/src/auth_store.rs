@@ -102,6 +102,39 @@ impl FileAuthStore {
         Self { path }
     }
 
+    /// The store in another file, for tests.
+    #[cfg(all(test, feature = "x-api"))]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// The key of the provider's stored profile that `matches`.
+    #[cfg(feature = "x-api")]
+    pub(crate) fn find_key(
+        &self,
+        provider: &str,
+        matches: impl Fn(&AuthDetails) -> bool,
+    ) -> Option<String> {
+        self.read_map()
+            .into_iter()
+            .filter(|(key, details)| Self::parse_key(key).0 == provider && matches(details))
+            .map(|(key, _)| key)
+            .min()
+    }
+
+    /// Sets some fields of one stored key and keeps its others.
+    #[cfg(feature = "x-api")]
+    pub(crate) fn merge(&self, key: &str, fields: &AuthDetails) -> Result<(), StoreError> {
+        self.update(|map| {
+            let details = map.entry(key.to_string()).or_default();
+            for (name, value) in fields.iter() {
+                details.insert(name.clone(), value.clone());
+            }
+            true
+        })
+        .map(|_| ())
+    }
+
     /// Returns the path to the auth config file
     pub fn config_path(&self) -> String {
         self.path.display().to_string()
