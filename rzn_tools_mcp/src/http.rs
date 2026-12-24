@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     io,
     net::SocketAddr,
@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -36,6 +36,9 @@ const CACHE_CONTROL_HEADER: &str = "cache-control";
 const PRAGMA_HEADER: &str = "pragma";
 const HTTP_NO_STORE: &str = "no-store, max-age=0";
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8000";
+
+/// A client that goes away without a DELETE leaves its session behind for this long.
+const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -68,7 +71,7 @@ impl HttpServer {
         Self {
             state: AppState {
                 handler: Arc::new(handler),
-                sessions: Arc::new(RwLock::new(HashSet::new())),
+                sessions: Arc::new(RwLock::new(Sessions::default())),
                 cached_init: Arc::new(RwLock::new(None)),
                 bind: config.bind,
                 allowed_hosts: Arc::new(config.allowed_hosts),
@@ -129,10 +132,28 @@ impl HttpServer {
     }
 }
 
+/// The open sessions, and when each was last used.
+#[derive(Default)]
+struct Sessions(HashMap<String, Instant>);
+
+impl Sessions {
+    /// Adds a session, and drops those that have been idle for longer than the limit.
+    fn open(&mut self, id: String, now: Instant) {
+        self.0
+            .retain(|_, used| now.saturating_duration_since(*used) <= SESSION_IDLE_LIMIT);
+        self.0.insert(id, now);
+    }
+
+    /// Notes that a session was used. `false` when there is none.
+    fn touch(&mut self, id: &str, now: Instant) -> bool {
+        self.0.get_mut(id).map(|used| *used = now).is_some()
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     handler: Arc<JsonRpcHandler>,
-    sessions: Arc<RwLock<HashSet<String>>>,
+    sessions: Arc<RwLock<Sessions>>,
     cached_init: Arc<RwLock<Option<Map<String, Value>>>>,
     bind: SocketAddr,
     allowed_hosts: Arc<Option<HashSet<String>>>,
@@ -198,7 +219,7 @@ async fn handle_mcp(
 
 async fn handle_delete(state: AppState, headers: HeaderMap) -> Response {
     if let Some(session_id) = session_id_from_headers(&headers) {
-        state.sessions.write().await.remove(&session_id);
+        state.sessions.write().await.0.remove(&session_id);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -223,7 +244,9 @@ async fn handle_post(state: AppState, headers: HeaderMap, body: Bytes) -> Respon
 
     if method == "initialize" {
         let session_id = new_session_id();
-        state.sessions.write().await.insert(session_id.clone());
+        let mut sessions = state.sessions.write().await;
+        sessions.open(session_id.clone(), Instant::now());
+        drop(sessions);
 
         let result = cached_or_live_initialize(&state, &request).await;
         return json_or_sse_response(StatusCode::OK, result, wants_sse, Some(session_id));
@@ -231,7 +254,7 @@ async fn handle_post(state: AppState, headers: HeaderMap, body: Bytes) -> Respon
 
     let session_id = session_id_from_headers(&headers);
     let session_valid = match session_id.as_ref() {
-        Some(id) => state.sessions.read().await.contains(id),
+        Some(id) => state.sessions.write().await.touch(id, Instant::now()),
         None => false,
     };
     if !session_valid {
@@ -486,8 +509,28 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{curate_http_tool_catalog, host_only, http_catalog_name};
+    use super::{
+        curate_http_tool_catalog, host_only, http_catalog_name, Sessions, SESSION_IDLE_LIMIT,
+    };
     use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_new_session_drops_the_idle_ones_and_keeps_the_used_ones() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut sessions = Sessions::default();
+        sessions.open("idle".into(), start);
+        sessions.open("used".into(), start);
+        assert!(sessions.touch("used", start + second));
+
+        let later = start + SESSION_IDLE_LIMIT + second;
+        sessions.open("new".into(), later);
+        assert!(!sessions.touch("idle", later));
+        assert!(sessions.touch("used", later));
+        assert!(sessions.touch("new", later));
+        assert!(!sessions.touch("unknown", later));
+    }
 
     #[test]
     fn strips_simple_host_ports() {
