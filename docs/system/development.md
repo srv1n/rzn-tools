@@ -34,8 +34,8 @@ Run the smallest check that covers your change. Run the complete checks before a
 
 ## Apple Silicon
 
-CI has no Apple Silicon job. Its macOS tests run on an Intel Mac, and it builds the
-`aarch64-apple-darwin` CLI there without running it.
+CI has no Apple Silicon job. Its macOS tests run on an Intel Mac. CI and the release workflow build
+the `aarch64-apple-darwin` CLI there without running it.
 
 **Why.** GitHub often has no Apple Silicon Mac free. On 22 and 23 December 2026, 11 of 18 `macos-26`
 jobs got no machine and all 9 `macos-26-intel` jobs did. GitHub calls it
@@ -53,6 +53,8 @@ make test CARGO_ARGS="--workspace --features server-full --no-fail-fast"
 - Do not tag a release until it passes. Record it in the release's ticket, as a row in its
   Verification table: the command, the commit it ran on, and how many tests passed and failed. Name it
   when you ask for the release.
+- After the release, run the published `aarch64-apple-darwin` binary's `--version` on the Air and
+  record it in the same row: no job has run that binary.
 - Commits between the tested one and the tag may change only the version, docs and ticket files.
 - Do not make the Air a GitHub runner. This repository is public, so a stranger's pull request could
   run code on it.
@@ -67,15 +69,14 @@ make test CARGO_ARGS="--workspace --features server-full --no-fail-fast"
    gh run list --workflow ci.yml --event workflow_dispatch
    ```
 
-Then set the test job and the `aarch64-apple-darwin` build in `.github/workflows/ci.yml` to
-`macos-26`, and delete this section's required step.
+Then set the test job in `.github/workflows/ci.yml`, and the `aarch64-apple-darwin` build there and
+in `.github/workflows/release.yml`, to `macos-26`, and delete this section's required step.
 
 ## When a CI job gets no Mac
 
 The job ends `cancelled` after about 15 to 30 minutes, with no steps, and the run reads as failed. Its
 note says "The job was not acquired by Runner of type hosted". Nothing in the commit causes it. Intel
-jobs rarely have it. The release workflow still builds `aarch64-apple-darwin` on `macos-26`, so a
-release can.
+jobs, which CI and releases use, rarely have it.
 
 1. Read the other jobs. A cancelled job does not hide a failure in them.
 2. Rerun only the cancelled job. This works for 30 days and can take more than one try.

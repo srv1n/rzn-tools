@@ -41,7 +41,8 @@ jobs:
             binary: rzn-tools
             archive_kind: tar.gz
             features: --all-features
-          - runner: macos-26
+          # Built on Intel: GitHub often has no Apple Silicon Mac free (docs/system/development.md).
+          - runner: macos-26-intel
             target: aarch64-apple-darwin
             binary: rzn-tools
             archive_kind: tar.gz
@@ -55,6 +56,9 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: mozilla-actions/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Both Mac targets run on one kind of machine, so each needs its own cache.
+          key: ${{ matrix.target }}
       - run: make build-release CARGO_ARGS="--target ${{ matrix.target }} -p rzn_tools_cli ${{ matrix.features }}"
       - if: matrix.archive_kind == 'tar.gz'
         run: |
