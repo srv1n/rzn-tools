@@ -98,7 +98,8 @@ pub(super) fn video_item(
     info: &YouTubeVideoDetails,
     transcript: Result<(&[TimedTextSegment], &str, bool), &str>,
 ) -> Item {
-    // The watch page gives a date; when it does not, the date stays absent.
+    // Only the watch page gives a date. A video read while YouTube refuses that page has none, and
+    // `published_at` stays absent: never the time of the read, nor a label.
     let published_at = info
         .publish_date
         .as_deref()

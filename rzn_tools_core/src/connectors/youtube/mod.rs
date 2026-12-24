@@ -3657,7 +3657,8 @@ fn caption_failure(
 }
 
 /// The video as the visionOS player gives it, for a watch page that answered a bot check. That
-/// player has no dates, so they come from the page when it holds any.
+/// player has no dates, so they come from the page when it holds any; otherwise the video has none,
+/// and none is made up.
 async fn player_behind_bot_check(
     client: &HttpClient,
     origin: &str,
@@ -5528,6 +5529,34 @@ mod tests {
             .unwrap();
         assert_eq!(captions.text, "hello");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A refused page without dates: the whole video, with no date and nothing in its place.
+        let player = player_behind_bot_check(
+            &client,
+            &origin,
+            VISITED,
+            Some(&refused_player()),
+            "fixture123",
+        )
+        .await
+        .unwrap();
+        let details = parse_video_details(&player, "fixture123").unwrap();
+        let read = Ok((
+            captions.segments.as_slice(),
+            captions.language_code.as_str(),
+            captions.is_generated,
+        ));
+        let item = item_v2::video_answer("fixture123", &details, read).unwrap();
+        item.check().expect("an undated video is a full item");
+        let undated = serde_json::to_value(&item).unwrap();
+        assert_eq!(undated["blocks"][0]["text"], "hello");
+        // Only the date tells it from the same video read from a page that gave one.
+        let dated = parse_video_details(&player_fixture(), "fixture123").unwrap();
+        let dated = item_v2::video_answer("fixture123", &dated, read).unwrap();
+        let mut dated = serde_json::to_value(&dated).unwrap();
+        let date = dated.as_object_mut().unwrap().remove("published_at");
+        assert_eq!(date, Some(json!("2026-01-02T00:00:00+00:00")));
+        assert_eq!(undated, dated);
 
         // Refused by both, it stays the bot check.
         let stale = VISITED.replace("visitor", "stale");

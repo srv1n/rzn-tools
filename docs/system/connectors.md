@@ -209,8 +209,10 @@ Neither says what the app may no longer see, so absence and `gone` need proof:
 YouTube transcript reads first use the watch page's caption tracks. If tracks are missing, or
 come back empty or fail, the connector asks the visionOS player with the page's visitor id, then
 tries `yt-dlp` from `PATH`. A watch page refused by the bot check gets the same visionOS try when
-it holds a visitor id; such an item may lack its publish date
-([evidence](youtube-bot-check-20261224.md)). All paths prefer manual English captions, then generated English, then another
+it holds a visitor id ([evidence](youtube-bot-check-20261224.md)). That player gives no dates, so
+unless the refused page holds one the item has no `published_at`: the field is absent, never null,
+a guess or the time of the read, and the rest of the item is the same. A reader that needs a date takes it
+from another source. All paths prefer manual English captions, then generated English, then another
 available language. The fallback prefers yt-dlp's `en-orig` track over an
 auto-translated `en` track, which YouTube may rate-limit. The `-orig` alias is
 removed from the reported language code. The fallback reads JSON3 captions and
