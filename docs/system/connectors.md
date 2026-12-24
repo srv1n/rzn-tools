@@ -58,7 +58,8 @@ Each has a `describe` tool (`rzn.describe/v2`) whose `list_tool` and `get_tool` 
   marks of the tokens followed, never keys, and is refused for another channel or playlist.
   Listing entries keep YouTube's relative time as a label. `get` answers per key: the item;
   `gone` only when YouTube says the video no longer exists; a typed failure otherwise. A video
-  with no captions yet fails `transient` `captions_unavailable` and stays owed. YouTube's "Sign in
+  with no captions yet fails `transient` `captions_unavailable` and stays owed; captions that YouTube lists but sends
+  empty fail `transient` `empty_transcript`. YouTube's "Sign in
   to confirm you're not a bot" fails `rate_limited` `bot_check`, for the video or for its captions:
   the check is on the address that asks, so the video stays owed and is read later. Private,
   regional and age blocks are `permanent` failures, not deletions.
@@ -205,9 +206,11 @@ Neither says what the app may no longer see, so absence and `gone` need proof:
 | `telegram` | Login, dialog, message, search, and send | Login state stays in the process. |
 | `whatsapp` | Local WuzAPI sidecar and message operations | The sidecar is unofficial. |
 
-YouTube transcript reads first use the watch page's caption tracks. If tracks are
-missing or the caption request fails, the connector tries `yt-dlp` from `PATH`.
-Both paths prefer manual English captions, then generated English, then another
+YouTube transcript reads first use the watch page's caption tracks. If tracks are missing, or
+come back empty or fail, the connector asks the visionOS player with the page's visitor id, then
+tries `yt-dlp` from `PATH`. A watch page refused by the bot check gets the same visionOS try when
+it holds a visitor id; such an item may lack its publish date
+([evidence](youtube-bot-check-20261224.md)). All paths prefer manual English captions, then generated English, then another
 available language. The fallback prefers yt-dlp's `en-orig` track over an
 auto-translated `en` track, which YouTube may rate-limit. The `-orig` alias is
 removed from the reported language code. The fallback reads JSON3 captions and

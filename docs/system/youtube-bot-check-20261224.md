@@ -38,3 +38,6 @@ Tried from Sarav's Mac on the home address, 06:54 to 06:57 IST, on the gate play
 - FreeTube 0.26.1 (11 Dec) fixed failed playback (403), not the bot check: it stops using the player
   answer inside the page, and mints a valid PO token before asking for another.
 - yt-dlp's notes say the visionOS player does not serve "made for kids" videos.
+- **Through the connector, after the change** (TSK-T-0004), same address, 07:58 IST, one `youtube get`
+  each, no yt-dlp installed: 998 and 2,401 caption segments, with publish dates. YouTube served the
+  watch page both times, so the refused-page case is still shown only against a test server.

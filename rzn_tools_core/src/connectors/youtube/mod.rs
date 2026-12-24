@@ -1205,7 +1205,25 @@ impl Connector for YouTubeConnector {
                 let want_item = input.output_format == OutputFormat::ItemV2;
                 let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
                 let watch_html = fetch_youtube_watch_html(&client, &video_id).await?;
-                let player = extract_player_response(&watch_html);
+                let mut player = extract_player_response(&watch_html);
+                let page_refused = watch_refusal(&watch_html, player.as_ref().ok())
+                    .is_some_and(|(code, _)| code == BOT_CHECK);
+                if page_refused {
+                    match player_behind_bot_check(
+                        &client,
+                        YOUTUBE_ORIGIN,
+                        &watch_html,
+                        player.as_ref().ok(),
+                        &video_id,
+                    )
+                    .await
+                    {
+                        Ok(answer) => player = Ok(answer),
+                        Err((code, detail)) => {
+                            tracing::warn!(reason = code, detail = %detail, video_id = %video_id, "visionOS player gave no video");
+                        }
+                    }
+                }
                 if want_item {
                     // Per key: a video YouTube says is gone answers `gone`; one it will not
                     // play for another reason is a typed failure, never a deletion.
@@ -1229,7 +1247,7 @@ impl Connector for YouTubeConnector {
                     &self.egress,
                     &player,
                     &video_id,
-                    &watch_html,
+                    (!page_refused).then_some(watch_html.as_str()),
                 )
                 .await;
                 if want_item {
@@ -3561,77 +3579,152 @@ fn extract_video_chapters(player: &Value) -> Vec<VideoChapter> {
     chapters
 }
 
-/// The watch page's caption URLs need a proof-of-origin token since late 2026 and come back
-/// empty without one; the Android player's caption URLs still answer, so they are the second try.
+const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
+
+/// The visionOS player, as yt-dlp 2026.12.12 describes it: its caption URLs need no
+/// proof-of-origin token. YouTube refuses the call as a bot when it carries no visitor id.
+const VISIONOS_VERSION: &str = "1.02";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) \
+AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+/// YouTube listed captions and then sent none of their text.
+const EMPTY_TRANSCRIPT: &str = "empty_transcript";
+
+/// A video's captions: the watch page's, then the visionOS player's, then yt-dlp's. The page's
+/// own caption URLs come back empty without a proof-of-origin token since late 2026.
+/// `watch_html` is `None` when `player` is already the visionOS one.
 async fn fetch_transcript_with_fallback(
     client: &HttpClient,
     egress: &Egress,
     player: &Value,
     video_id: &str,
-    watch_html: &str,
+    watch_html: Option<&str>,
+) -> Result<TimedTextTranscript, (&'static str, String)> {
+    let failure =
+        match fetch_player_captions(client, YOUTUBE_ORIGIN, player, video_id, watch_html).await {
+            Ok(transcript) => return Ok(transcript),
+            Err(failure) => failure,
+        };
+    match fetch_transcript_via_yt_dlp(client, egress, video_id).await {
+        Ok(transcript) => Ok(transcript),
+        Err(fallback) => {
+            tracing::warn!(error = %fallback, video_id, "Optional yt-dlp fallback failed");
+            Err(failure)
+        }
+    }
+}
+
+/// The captions of `player`, then of the visionOS player.
+async fn fetch_player_captions(
+    client: &HttpClient,
+    origin: &str,
+    player: &Value,
+    video_id: &str,
+    watch_html: Option<&str>,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
     let primary = match fetch_transcript_from_player(client, player).await {
         Ok(transcript) => return Ok(transcript),
         Err(primary) => primary,
     };
-    let android = match fetch_android_player(client, watch_html, video_id).await {
-        Ok(android) => match playability_problem(&android) {
-            Some((BOT_CHECK, reason)) => Err((BOT_CHECK, reason)),
-            _ => fetch_transcript_from_player(client, &android).await,
-        },
-        Err(error) => Err(("upstream_request_failed", error.to_string())),
+    let Some(watch_html) = watch_html else {
+        return Err(primary);
     };
-    match android {
-        Ok(transcript) => Ok(transcript),
-        Err(android) => {
-            tracing::warn!(error = %android.1, video_id, "Android player captions failed");
-            match fetch_transcript_via_yt_dlp(client, egress, video_id).await {
-                Ok(transcript) => Ok(transcript),
-                Err(fallback) => {
-                    tracing::warn!(error = %fallback, video_id, "Optional yt-dlp fallback failed");
-                    Err(caption_failure(primary, android))
-                }
-            }
-        }
-    }
+    let second = match fetch_visionos_player(client, origin, watch_html, video_id).await {
+        Ok(visionos) => match playability_problem(&visionos) {
+            Some((BOT_CHECK, reason)) => Err((BOT_CHECK, reason)),
+            _ => fetch_transcript_from_player(client, &visionos).await,
+        },
+        Err(error) => Err(error),
+    };
+    second.map_err(|second| {
+        tracing::warn!(error = %second.1, video_id, "visionOS player captions failed");
+        caption_failure(primary, second)
+    })
 }
 
 /// The reason to give when no player's captions could be read: the watch page's, unless it only
-/// failed to load them and the Android player was refused by the bot check. A watch page that
+/// failed to load them and the second player was refused by the bot check. A watch page that
 /// lists no captions has answered.
 fn caption_failure(
     primary: (&'static str, String),
-    android: (&'static str, String),
+    second: (&'static str, String),
 ) -> (&'static str, String) {
-    if android.0 == BOT_CHECK && primary.0 != "transcripts_disabled" {
-        android
+    if second.0 == BOT_CHECK && primary.0 != "transcripts_disabled" {
+        second
     } else {
         primary
     }
 }
 
-const ANDROID_CLIENT_VERSION: &str = "20.10.38";
-
-async fn fetch_android_player(
+/// The video as the visionOS player gives it, for a watch page that answered a bot check. That
+/// player has no dates, so they come from the page when it holds any.
+async fn player_behind_bot_check(
     client: &HttpClient,
+    origin: &str,
+    watch_html: &str,
+    page_player: Option<&Value>,
+    video_id: &str,
+) -> Result<Value, (&'static str, String)> {
+    let mut player = fetch_visionos_player(client, origin, watch_html, video_id).await?;
+    if let Some(problem) = playability_problem(&player) {
+        return Err(problem);
+    }
+    if player.get("microformat").is_none() {
+        if let Some(dates) = page_player.and_then(|page| page.get("microformat")) {
+            player["microformat"] = dates.clone();
+        }
+    }
+    Ok(player)
+}
+
+/// The visitor id YouTube gave this page.
+fn page_visitor_id(html: &str) -> Option<String> {
+    ["\"VISITOR_DATA\":", "\"visitorData\":"]
+        .iter()
+        .find_map(|marker| {
+            let rest = &html[html.find(marker)? + marker.len()..];
+            let id = serde_json::Deserializer::from_str(rest)
+                .into_iter::<String>()
+                .next()?
+                .ok()?;
+            (!id.is_empty()).then_some(id)
+        })
+}
+
+async fn fetch_visionos_player(
+    client: &HttpClient,
+    origin: &str,
     watch_html: &str,
     video_id: &str,
-) -> Result<Value, ConnectorError> {
-    let api_key = extract_innertube_config(watch_html)?.api_key;
-    client
-        .post(format!("https://www.youtube.com/youtubei/v1/player?key={api_key}"))
+) -> Result<Value, (&'static str, String)> {
+    let failed = |error: String| ("upstream_request_failed", error);
+    let visitor_id = page_visitor_id(watch_html)
+        .ok_or_else(|| failed("the watch page held no visitor id".to_string()))?;
+    let response = client
+        .post(format!("{origin}/youtubei/v1/player?prettyPrint=false"))
+        .header("user-agent", VISIONOS_USER_AGENT)
+        .header("x-goog-visitor-id", visitor_id)
+        .header("x-youtube-client-name", "101")
+        .header("x-youtube-client-version", VISIONOS_VERSION)
+        .header("origin", YOUTUBE_ORIGIN)
         .json(&json!({
-            "context": {"client": {"clientName": "ANDROID", "clientVersion": ANDROID_CLIENT_VERSION}},
+            "context": {"client": {
+                "clientName": "VISIONOS",
+                "clientVersion": VISIONOS_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "userAgent": VISIONOS_USER_AGENT,
+                "hl": "en",
+            }},
             "videoId": video_id,
         }))
         .send()
         .await
-        .map_err(ConnectorError::HttpRequest)?
-        .error_for_status()
-        .map_err(ConnectorError::HttpRequest)?
-        .json()
-        .await
-        .map_err(ConnectorError::HttpRequest)
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| failed(e.to_string()))?;
+    response.json().await.map_err(|e| failed(e.to_string()))
 }
 
 async fn fetch_transcript_from_player(
@@ -3666,7 +3759,6 @@ async fn fetch_transcript_from_player(
             transcript.is_generated = selected.kind.as_deref() == Some("asr");
             transcript
         })
-        .map_err(|error| ("upstream_request_failed", error.to_string()))
 }
 
 fn extract_caption_tracks(player: &Value) -> Result<Vec<TimedTextTrack>, ConnectorError> {
@@ -3707,6 +3799,7 @@ async fn fetch_transcript_via_yt_dlp(
             transcript.is_generated = is_generated;
             transcript
         })
+        .map_err(|(code, detail)| ConnectorError::Other(format!("{code}: {detail}")))
 }
 
 fn select_preferred_caption_track(tracks: &[TimedTextTrack]) -> Option<&TimedTextTrack> {
@@ -3852,21 +3945,26 @@ fn select_track_url(tracks: &Value) -> Option<String> {
 async fn fetch_transcript_from_timedtext_url(
     client: &HttpClient,
     timedtext_url: &str,
-) -> Result<TimedTextTranscript, ConnectorError> {
-    let json3: Value = client
+) -> Result<TimedTextTranscript, (&'static str, String)> {
+    let failed = |error: String| ("upstream_request_failed", error);
+    let empty = || {
+        let detail = "YouTube answered the caption request without any text";
+        (EMPTY_TRANSCRIPT, detail.to_string())
+    };
+    let body = client
         .get(timedtext_url)
         .send()
         .await
-        .map_err(|e| ConnectorError::Other(e.to_string()))?
-        .error_for_status()
-        .map_err(|e| ConnectorError::Other(e.to_string()))?
-        .json()
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| failed(e.to_string()))?
+        .text()
         .await
-        .map_err(|e| ConnectorError::Other(e.to_string()))?;
-
-    parse_json3_transcript(&json3).ok_or_else(|| {
-        ConnectorError::Other("TimedText transcript response had no text events".to_string())
-    })
+        .map_err(|e| failed(e.to_string()))?;
+    if body.trim().is_empty() {
+        return Err(empty());
+    }
+    let json3: Value = serde_json::from_str(&body).map_err(|e| failed(e.to_string()))?;
+    parse_json3_transcript(&json3).ok_or_else(empty)
 }
 
 fn parse_json3_transcript(json3: &Value) -> Option<TimedTextTranscript> {
@@ -5321,6 +5419,122 @@ mod tests {
         // The watch page played and lists no captions: that is the answer.
         let none = ("transcripts_disabled", "no tracks".to_string());
         assert_eq!(caption_failure(none.clone(), bot()), none);
+    }
+
+    /// A YouTube whose visionOS player wants visitor id `visitor==`. `/text` answers captions and
+    /// any other caption URL nothing. Counts the player calls.
+    async fn serve_youtube(
+        vision_captions: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, count) = (origin.clone(), calls.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = String::new();
+                let mut buffer = [0u8; 8192];
+                // The player call's body is one JSON object, and its last key is videoId.
+                while !(request.starts_with("GET") && request.ends_with("\r\n\r\n")
+                    || request.contains("\"videoId\"") && request.ends_with('}'))
+                {
+                    match stream.read(&mut buffer).await {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                        _ => break,
+                    }
+                }
+                let body = if request.starts_with("POST /youtubei/v1/player") {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if request.contains("x-goog-visitor-id: visitor==\r\n")
+                        && request.contains("VISIONOS")
+                    {
+                        let mut player = player_with_captions(&format!("{base}{vision_captions}"));
+                        player.as_object_mut().unwrap().remove("microformat");
+                        player.to_string()
+                    } else {
+                        refused_player().to_string()
+                    }
+                } else if request.starts_with("GET /text") {
+                    r#"{"events":[{"tStartMs":0,"dDurationMs":5,"segs":[{"utf8":"hello"}]}]}"#
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (origin, calls)
+    }
+
+    fn player_with_captions(url: &str) -> Value {
+        let mut player = player_fixture();
+        player["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"] =
+            json!([{ "baseUrl": url, "languageCode": "en" }]);
+        player
+    }
+
+    fn refused_player() -> Value {
+        json!({"playabilityStatus": {"status": "LOGIN_REQUIRED",
+            "reason": "Sign in to confirm you're not a bot"}})
+    }
+
+    const VISITED: &str = r#"<script>ytcfg.set({"VISITOR_DATA":"visitor\u003d\u003d"});</script>"#;
+
+    #[tokio::test]
+    async fn a_page_served_with_empty_captions_is_read_through_the_visionos_player() {
+        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let (origin, _) = serve_youtube("/text").await;
+        let page = player_with_captions(&format!("{origin}/empty"));
+        let read = |html| fetch_player_captions(&client, &origin, &page, "fixture123", html);
+        assert_eq!(read(Some(VISITED)).await.unwrap().text, "hello");
+
+        // Without a visitor id there is no second try, and the reason is the empty captions.
+        assert_eq!(read(Some("<html>")).await.unwrap_err().0, EMPTY_TRANSCRIPT);
+        // A refused second try is the bot check.
+        let other = VISITED.replace("visitor", "stale");
+        assert_eq!(read(Some(&other)).await.unwrap_err().0, BOT_CHECK);
+
+        // Both empty: owed under a reason of its own, never an item without text.
+        let (origin, _) = serve_youtube("/empty").await;
+        let empty = fetch_player_captions(&client, &origin, &page, "fixture123", Some(VISITED))
+            .await
+            .unwrap_err();
+        assert_eq!(empty.0, EMPTY_TRANSCRIPT);
+        let details = parse_video_details(&page, "fixture123").unwrap();
+        let answer = item_v2::video_answer("fixture123", &details, Err(empty.0)).unwrap_err();
+        let failure = &answer.failed["youtube:video:fixture123"];
+        assert_eq!(failure.class, GetErrorClass::Transient);
+        assert_eq!(failure.code.as_deref(), Some("empty_transcript"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_with_a_visitor_id_is_tried_once_through_the_visionos_player() {
+        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let (origin, calls) = serve_youtube("/text").await;
+        let mut page = refused_player();
+        page["microformat"] = player_fixture()["microformat"].clone();
+        let player = player_behind_bot_check(&client, &origin, VISITED, Some(&page), "fixture123")
+            .await
+            .unwrap();
+        let details = parse_video_details(&player, "fixture123").unwrap();
+        assert_eq!(details.publish_date.as_deref(), Some("2026-01-02"));
+        let captions = fetch_player_captions(&client, &origin, &player, "fixture123", None)
+            .await
+            .unwrap();
+        assert_eq!(captions.text, "hello");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Refused by both, it stays the bot check.
+        let stale = VISITED.replace("visitor", "stale");
+        let error = player_behind_bot_check(&client, &origin, &stale, None, "fixture123")
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, BOT_CHECK);
     }
 
     #[test]

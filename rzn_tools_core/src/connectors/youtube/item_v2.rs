@@ -74,6 +74,8 @@ pub(super) fn video_answer(
         "ip_blocked" => (GetErrorClass::RateLimited, "ip_blocked"),
         "bot_check" => (GetErrorClass::RateLimited, "bot_check"),
         "upstream_request_failed" => (GetErrorClass::Transient, "upstream_request_failed"),
+        // Captions that YouTube lists but sends empty, unlike a video that has none.
+        "empty_transcript" => (GetErrorClass::Transient, "empty_transcript"),
         _ => (GetErrorClass::Transient, "captions_unavailable"),
     };
     let mut batch = ItemsBatch::default();
@@ -424,11 +426,7 @@ mod tests {
     #[test]
     fn unavailable_captions_remain_owed_rather_than_gone() {
         use crate::item::get_answer_from_value;
-        for reason in [
-            "transcripts_disabled",
-            "empty_transcript",
-            "no_english_transcript",
-        ] {
+        for reason in ["transcripts_disabled", "no_english_transcript"] {
             let batch = video_answer("vid1", &details(), Err(reason)).unwrap_err();
             let answer = get_answer_from_value(serde_json::to_value(&batch).unwrap()).unwrap();
             assert!(
@@ -448,11 +446,11 @@ mod tests {
             assert_eq!(failure.code.as_deref(), Some("captions_unavailable"));
             assert_eq!(failure.message.as_deref(), Some(reason));
         }
-        // No caption segments at all is the same case.
+        // Captions that came back empty say so.
         let empty = video_answer("vid1", &details(), Ok((&[], "en", true))).unwrap_err();
         assert_eq!(
             empty.failed["youtube:video:vid1"].code.as_deref(),
-            Some("captions_unavailable")
+            Some("empty_transcript")
         );
         // Captions refused by the bot check are owed under its name, not as missing captions.
         let refused = video_answer("vid1", &details(), Err("bot_check")).unwrap_err();
