@@ -94,6 +94,13 @@ pub struct RunSummary {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_results: u64,
+    /// Lines of the whole log that could not be read; one may have belonged to this run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_lines: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -104,11 +111,18 @@ pub struct UsageSummary {
     pub total_output_tokens: u64,
     pub total_results: u64,
     pub runs: HashMap<String, RunSummary>,
+    /// Lines of the log that could not be read, so their events are not counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_lines: u64,
 }
 
 pub trait UsageStore: Send + Sync {
     fn record(&self, event: &UsageEvent) -> Result<(), UsageError>;
     fn load_all(&self) -> Result<Vec<UsageEvent>, UsageError>;
+    /// The events, and how many stored lines could not be read.
+    fn load_counted(&self) -> Result<(Vec<UsageEvent>, u64), UsageError> {
+        Ok((self.load_all()?, 0))
+    }
 }
 
 pub struct InMemoryUsageStore {
@@ -171,26 +185,36 @@ impl FileUsageStore {
 impl UsageStore for FileUsageStore {
     fn record(&self, event: &UsageEvent) -> Result<(), UsageError> {
         let mut file = self.file.lock().expect("usage store poisoned");
-        let line = serde_json::to_string(event)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-        Ok(())
+        append_event(&mut *file, event)
     }
 
     fn load_all(&self) -> Result<Vec<UsageEvent>, UsageError> {
-        let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
-        let mut out = Vec::new();
-        for line in reader.lines() {
+        Ok(self.load_counted()?.0)
+    }
+
+    fn load_counted(&self) -> Result<(Vec<UsageEvent>, u64), UsageError> {
+        let mut events = Vec::new();
+        let mut skipped = 0;
+        for line in BufReader::new(File::open(&self.path)?).split(b'\n') {
             let line = line?;
-            if line.trim().is_empty() {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let event: UsageEvent = serde_json::from_str(&line)?;
-            out.push(event);
+            match serde_json::from_slice(&line) {
+                Ok(event) => events.push(event),
+                Err(_) => skipped += 1,
+            }
         }
-        Ok(out)
+        Ok((events, skipped))
     }
+}
+
+/// One write for the whole line: other processes append to the same file.
+fn append_event(out: &mut impl Write, event: &UsageEvent) -> Result<(), UsageError> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -392,14 +416,18 @@ impl UsageManager {
     }
 
     pub fn summarize_all(&self) -> Result<UsageSummary, UsageError> {
-        let events = self.store.load_all()?;
-        Ok(summarize_events(events.iter()))
+        let (events, skipped_lines) = self.store.load_counted()?;
+        Ok(UsageSummary {
+            skipped_lines,
+            ..summarize_events(events.iter())
+        })
     }
 
     pub fn summarize_run(&self, run_id: &str) -> Result<RunSummary, UsageError> {
-        let events = self.store.load_all()?;
+        let (events, skipped_lines) = self.store.load_counted()?;
         let mut summary = RunSummary {
             run_id: run_id.to_string(),
+            skipped_lines,
             ..Default::default()
         };
         for event in events.iter().filter(|e| e.run_id == run_id) {
@@ -780,4 +808,55 @@ fn new_id(prefix: &str) -> String {
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     format!("{}-{}-{}-{}", prefix, ts, pid, seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(run_id: &str) -> UsageEvent {
+        let catalog = PricingCatalog::load_default().unwrap();
+        let usage = UsageManager::new(std::sync::Arc::new(InMemoryUsageStore::new()), catalog);
+        let event = usage.estimate_event(
+            "fake", "get", "fake", run_id, "request", None, "ok", 1, None, None,
+        );
+        event.0
+    }
+
+    #[test]
+    fn a_broken_line_is_skipped_and_counted() {
+        let path = std::env::temp_dir().join(format!("rzn-usage-{}.jsonl", std::process::id()));
+        let store = FileUsageStore::new(&path).unwrap();
+        store.record(&event("one")).unwrap();
+        // Half an event, cut inside a character.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"event_id\":\"\xe2\x82\n").unwrap();
+        store.record(&event("two")).unwrap();
+
+        let catalog = PricingCatalog::load_default().unwrap();
+        let usage = UsageManager::new(std::sync::Arc::new(store), catalog);
+        let all = usage.summarize_all().unwrap();
+        let run = usage.summarize_run("two").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((all.runs.len(), all.skipped_lines), (2, 1));
+        assert_eq!((run.run_id.as_str(), run.skipped_lines), ("two", 1));
+    }
+
+    #[test]
+    fn an_event_is_one_write_that_ends_its_line() {
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Writes(Vec::new());
+        append_event(&mut out, &event("one")).unwrap();
+        assert_eq!(out.0.len(), 1);
+        assert!(out.0[0].ends_with(b"}\n"));
+    }
 }

@@ -13,9 +13,9 @@ pub async fn run(
 ) -> Result<()> {
     let usage = UsageManager::new_default()
         .map_err(|e| CommandError::Other(format!("usage store error: {}", e)))?;
-    let events = usage
+    let (events, skipped_lines) = usage
         .store
-        .load_all()
+        .load_counted()
         .map_err(|e| CommandError::Other(format!("usage load error: {}", e)))?;
 
     let run_filter = if last {
@@ -46,7 +46,10 @@ pub async fn run(
         })
         .collect();
 
-    let report = build_report(&filtered, connector, tool, run_filter.as_deref());
+    let mut report = build_report(&filtered, connector, tool, run_filter.as_deref());
+    if skipped_lines > 0 {
+        report["skipped_lines"] = Value::from(skipped_lines);
+    }
 
     let data = OutputData::UsageReport { report };
     format_output(&data, &cli.output)?;

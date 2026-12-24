@@ -94,7 +94,7 @@ stored are skipped.
 - `workflows list` shows bundled, managed, and active asset roots.
 - `workflows sync` uses bundled assets unless `--remote` is present.
 - `skills` manages the bundled agent skill.
-- `usage` reads `~/.rzn-tools/usage.jsonl`.
+- `usage` reads `~/.rzn-tools/usage.jsonl`. Lines it cannot read are left out and counted as `skipped_lines`.
 - `pricing` reads embedded pricing data.
 - `report tool-broken` prints a failure report draft.
 
