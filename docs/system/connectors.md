@@ -254,7 +254,7 @@ scripts with
 | `github` | Issues, pull requests, code, repositories, and files | Read-only provider calls. |
 | `atlassian` | Jira issue and Confluence page reads | Read-only provider calls. |
 | `microsoft-graph` | Outlook mail and calendar | Can create drafts, send mail, and add attachments. |
-| `google-drive` | File list, read, export, download, and upload | Upload changes Drive. |
+| `google-drive` | File list, read, export, download, and upload | Upload changes Drive. `auth_poll` answers a `status`: `granted`, `pending`, `slow_down`, `denied` or `expired`; so does `microsoft-graph`. |
 | `google-gmail` | Message and thread reads | Read-only provider calls. |
 | `google-calendar` | Event reads and writes | Can create, update, delete, watch, and stop. |
 | `google-people` | Connection and person reads | Read-only provider calls. |

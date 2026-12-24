@@ -22,6 +22,36 @@ pub struct OAuthTokens {
     pub token_type: Option<String>,
 }
 
+/// What one poll of a device sign-in found.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DevicePoll {
+    Granted(OAuthTokens),
+    /// Not approved yet: poll again after the interval.
+    Pending,
+    /// Poll again, 5 seconds slower from now on.
+    SlowDown,
+    Denied,
+    /// The code is too old: start again.
+    Expired,
+}
+
+fn parse_device_poll(ok: bool, answer: &serde_json::Value) -> Result<DevicePoll, ConnectorError> {
+    if ok {
+        return parse_tokens(answer).map(DevicePoll::Granted);
+    }
+    match answer.get("error").and_then(|e| e.as_str()) {
+        Some("authorization_pending") => Ok(DevicePoll::Pending),
+        Some("slow_down") => Ok(DevicePoll::SlowDown),
+        // Microsoft has its own word for it.
+        Some("access_denied" | "authorization_declined") => Ok(DevicePoll::Denied),
+        Some("expired_token") => Ok(DevicePoll::Expired),
+        _ => Err(ConnectorError::Authentication(format!(
+            "poll failed: {answer}"
+        ))),
+    }
+}
+
 /// The tokens in a token endpoint's successful answer. One without an access token is an error, or
 /// an empty token would be stored as a good one. The answer itself can hold secrets.
 fn parse_tokens(answer: &serde_json::Value) -> Result<OAuthTokens, ConnectorError> {
@@ -93,7 +123,7 @@ pub async fn ms_device_poll(
     tenant_id: &str,
     client_id: &str,
     device_code: &str,
-) -> Result<OAuthTokens, ConnectorError> {
+) -> Result<DevicePoll, ConnectorError> {
     ms_device_poll_at(MS_AUTHORITY, tenant_id, client_id, device_code).await
 }
 
@@ -102,7 +132,7 @@ async fn ms_device_poll_at(
     tenant_id: &str,
     client_id: &str,
     device_code: &str,
-) -> Result<OAuthTokens, ConnectorError> {
+) -> Result<DevicePoll, ConnectorError> {
     let url = format!(
         "{authority}/{}/oauth2/v2.0/token",
         if tenant_id.is_empty() {
@@ -131,13 +161,7 @@ async fn ms_device_poll_at(
         .json::<serde_json::Value>()
         .await
         .map_err(|e| ConnectorError::Other(e.to_string()))?;
-    if !status.is_success() {
-        return Err(ConnectorError::Authentication(format!(
-            "poll failed: {}",
-            v
-        )));
-    }
-    parse_tokens(&v)
+    parse_device_poll(status.is_success(), &v)
 }
 
 pub async fn google_device_authorize(
@@ -189,7 +213,7 @@ pub async fn google_device_poll(
     client_id: &str,
     client_secret: Option<&str>,
     device_code: &str,
-) -> Result<OAuthTokens, ConnectorError> {
+) -> Result<DevicePoll, ConnectorError> {
     google_device_poll_at(GOOGLE_TOKEN_URL, client_id, client_secret, device_code).await
 }
 
@@ -198,7 +222,7 @@ async fn google_device_poll_at(
     client_id: &str,
     client_secret: Option<&str>,
     device_code: &str,
-) -> Result<OAuthTokens, ConnectorError> {
+) -> Result<DevicePoll, ConnectorError> {
     let mut body = vec![
         (
             "grant_type",
@@ -224,13 +248,7 @@ async fn google_device_poll_at(
         .json::<serde_json::Value>()
         .await
         .map_err(|e| ConnectorError::Other(e.to_string()))?;
-    if !status.is_success() {
-        return Err(ConnectorError::Authentication(format!(
-            "poll failed: {}",
-            v
-        )));
-    }
-    parse_tokens(&v)
+    parse_device_poll(status.is_success(), &v)
 }
 use std::collections::HashMap;
 fn now_epoch() -> i64 {
@@ -407,8 +425,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Answers every request with 200 and `body`.
-    async fn serve(body: &'static str) -> String {
+    async fn serve(status: &'static str, body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -423,7 +440,7 @@ mod tests {
                     }
                 }
                 let answer = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(answer.as_bytes()).await;
@@ -432,11 +449,51 @@ mod tests {
         url
     }
 
+    fn granted(poll: Result<DevicePoll, ConnectorError>) -> Result<OAuthTokens, ConnectorError> {
+        poll.map(|poll| match poll {
+            DevicePoll::Granted(tokens) => tokens,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_device_poll_says_whether_to_ask_again() {
+        for (error, status) in [
+            (r#"{"error":"authorization_pending"}"#, Some("pending")),
+            (r#"{"error":"slow_down"}"#, Some("slow_down")),
+            (r#"{"error":"access_denied"}"#, Some("denied")),
+            (r#"{"error":"authorization_declined"}"#, Some("denied")),
+            (r#"{"error":"expired_token"}"#, Some("expired")),
+            (r#"{"error":"invalid_client"}"#, None),
+            ("{}", None),
+        ] {
+            let url = serve("400 Bad Request", error).await;
+            for poll in [
+                ms_device_poll_at(&url, "", "client", "last").await,
+                google_device_poll_at(&url, "client", None, "last").await,
+            ] {
+                match status {
+                    Some(status) => {
+                        let answer = serde_json::to_value(poll.unwrap()).unwrap();
+                        assert_eq!(answer, serde_json::json!({ "status": status }));
+                    }
+                    None => assert!(matches!(poll, Err(ConnectorError::Authentication(_)))),
+                }
+            }
+        }
+        // A granted answer keeps its token fields beside the status.
+        let url = serve("200 OK", r#"{"access_token":"good"}"#).await;
+        let poll = ms_device_poll_at(&url, "", "client", "last").await.unwrap();
+        let answer = serde_json::to_value(poll).unwrap();
+        assert_eq!(answer["status"], "granted");
+        assert_eq!(answer["access_token"], "good");
+    }
+
     async fn all_four(url: &str) -> [Result<OAuthTokens, ConnectorError>; 4] {
         [
-            ms_device_poll_at(url, "", "client", "last").await,
+            granted(ms_device_poll_at(url, "", "client", "last").await),
             ms_refresh_token_at(url, "", "client", None, "last").await,
-            google_device_poll_at(url, "client", None, "last").await,
+            granted(google_device_poll_at(url, "client", None, "last").await),
             google_refresh_token_at(url, "client", None, "last").await,
         ]
     }
@@ -447,7 +504,7 @@ mod tests {
             r#"{"refresh_token":"s3cret","expires_in":3600}"#,
             r#"{"access_token":"","refresh_token":"s3cret","expires_in":3600}"#,
         ] {
-            for answer in all_four(&serve(body).await).await {
+            for answer in all_four(&serve("200 OK", body).await).await {
                 let error = answer.unwrap_err();
                 assert!(
                     matches!(error, ConnectorError::Authentication(_)),
@@ -457,7 +514,7 @@ mod tests {
                 assert!(!error.to_string().contains("s3cret"), "{error}");
             }
         }
-        let url = serve(r#"{"access_token":"good","expires_in":3600}"#).await;
+        let url = serve("200 OK", r#"{"access_token":"good","expires_in":3600}"#).await;
         for answer in all_four(&url).await {
             assert_eq!(answer.unwrap().access_token, "good");
         }

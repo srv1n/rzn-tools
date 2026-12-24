@@ -227,7 +227,7 @@ impl Connector for GraphConnector {
                 name: Cow::Borrowed("auth_poll"),
                 title: None,
                 description: Some(Cow::Borrowed(
-                    "Poll token endpoint for device flow using device_code.",
+                    "Check a device sign-in once. `status` is `granted` (the tokens follow), `pending` (check again after the `interval` that auth_start gave), `slow_down` (check again, 5 seconds slower), `denied`, or `expired` (call auth_start again).",
                 )),
                 input_schema: Arc::new(
                     json!({
@@ -911,11 +911,12 @@ impl Connector for GraphConnector {
                 let device_code = args.get("device_code").and_then(|v| v.as_str()).ok_or(
                     ConnectorError::InvalidParams("device_code is required".to_string()),
                 )?;
-                let tokens = oauth::ms_device_poll(tenant, client_id, device_code).await?;
-                if crate::oauth_client::should_persist_tokens() {
+                let poll = oauth::ms_device_poll(tenant, client_id, device_code).await?;
+                let persist = crate::oauth_client::should_persist_tokens();
+                if let (oauth::DevicePoll::Granted(tokens), true) = (&poll, persist) {
                     let mut own = self.auth.lock().await;
                     let mut auth = own.clone();
-                    oauth::apply_tokens(&mut auth, &tokens);
+                    oauth::apply_tokens(&mut auth, tokens);
                     // A refresh needs the app and tenant that this login was made with.
                     auth.insert("client_id".to_string(), client_id.to_string());
                     if !tenant.is_empty() {
@@ -926,8 +927,8 @@ impl Connector for GraphConnector {
                         *own = auth;
                     }
                 }
-                let text = serde_json::to_string(&tokens)?;
-                structured_result_with_text(&tokens, Some(text))
+                let text = serde_json::to_string(&poll)?;
+                structured_result_with_text(&poll, Some(text))
             }
             _ => Err(ConnectorError::ToolNotFound),
         }

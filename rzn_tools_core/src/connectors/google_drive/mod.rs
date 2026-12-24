@@ -97,7 +97,7 @@ impl Connector for DriveConnector {
         tools.push(Tool { name: Cow::Borrowed("upload_file_resumable"), title: None, description: Some(Cow::Borrowed("Resumable upload (requires explicit user permission).")), input_schema: Arc::new(serde_json::json!({"type":"object","properties":{"name":{"type":"string"},"mime_type":{"type":"string"},"data_base64":{"type":"string"},"parents":{"type":"array","items":{"type":"string"}}},"required":["name","mime_type","data_base64"]}).as_object().expect("Schema object").clone()), output_schema: None, annotations: None, icons: None });
         // Auth helpers
         tools.push(Tool { name: Cow::Borrowed("auth_start"), title: None, description: Some(Cow::Borrowed("Start device authorization for Google.")), input_schema: Arc::new(serde_json::json!({"type":"object","properties":{"client_id":{"type":"string"},"scopes":{"type":"string","description":"space-separated scopes"}},"required":["client_id"]}).as_object().expect("Schema object").clone()), output_schema: None, annotations: None, icons: None });
-        tools.push(Tool { name: Cow::Borrowed("auth_poll"), title: None, description: Some(Cow::Borrowed("Poll token endpoint for device flow.")), input_schema: Arc::new(serde_json::json!({"type":"object","properties":{"client_id":{"type":"string"},"client_secret":{"type":"string"},"device_code":{"type":"string"}},"required":["client_id","device_code"]}).as_object().expect("Schema object").clone()), output_schema: None, annotations: None, icons: None });
+        tools.push(Tool { name: Cow::Borrowed("auth_poll"), title: None, description: Some(Cow::Borrowed("Check a device sign-in once. `status` is `granted` (the tokens follow), `pending` (check again after the `interval` that auth_start gave), `slow_down` (check again, 5 seconds slower), `denied`, or `expired` (call auth_start again).")), input_schema: Arc::new(serde_json::json!({"type":"object","properties":{"client_id":{"type":"string"},"client_secret":{"type":"string"},"device_code":{"type":"string"}},"required":["client_id","device_code"]}).as_object().expect("Schema object").clone()), output_schema: None, annotations: None, icons: None });
         // Composite tool (optional)
         if cfg!(feature = "llm-macros") {
             tools.push(Tool { name: Cow::Borrowed("find_and_export"), title: None, description: Some(Cow::Borrowed("Find and export a Doc/Sheet/Slide (requires explicit user permission).")), input_schema: Arc::new(serde_json::json!({"type":"object","properties":{"q":{"type":"string","description":"Drive query; ignored if file_id provided"},"file_id":{"type":"string","description":"Export this file directly instead of searching"},"target_mime":{"type":"string","description":"e.g., application/pdf, text/csv, application/vnd.openxmlformats-officedocument.wordprocessingml.document"}},"anyOf":[{"required":["q","target_mime"]},{"required":["file_id","target_mime"]}]}).as_object().expect("Schema object").clone()), output_schema: None, annotations: None, icons: None });
@@ -566,16 +566,16 @@ impl Connector for DriveConnector {
                 let device_code = args.get("device_code").and_then(|v| v.as_str()).ok_or(
                     ConnectorError::InvalidParams("device_code is required".to_string()),
                 )?;
-                let tokens =
-                    oauth::google_device_poll(client_id, client_secret, device_code).await?;
-                let auth = signed_in(&self.auth, client_id, client_secret, &tokens);
-                if crate::oauth_client::should_persist_tokens() {
+                let poll = oauth::google_device_poll(client_id, client_secret, device_code).await?;
+                let persist = crate::oauth_client::should_persist_tokens();
+                if let (oauth::DevicePoll::Granted(tokens), true) = (&poll, persist) {
+                    let auth = signed_in(&self.auth, client_id, client_secret, tokens);
                     let store = FileAuthStore::new_default();
                     let _ = store.save(self.name(), &auth);
                     let _ = store.save("google-common", &auth);
                 }
-                let text = serde_json::to_string(&tokens)?;
-                structured_result_with_text(&tokens, Some(text))
+                let text = serde_json::to_string(&poll)?;
+                structured_result_with_text(&poll, Some(text))
             }
             _ => Err(ConnectorError::ToolNotFound),
         }
