@@ -249,6 +249,13 @@ pub(crate) fn apply_tokens(auth: &mut HashMap<String, String>, tokens: &OAuthTok
     }
 }
 
+/// The access token in `auth`, unless it has expired.
+pub(crate) fn live_ms_access(auth: &HashMap<String, String>) -> Option<&String> {
+    let expires_at = auth.get("expires_at")?.parse::<i64>().unwrap_or(0);
+    auth.get("access_token")
+        .filter(|_| expires_at > now_epoch())
+}
+
 /// The access token in `auth`, refreshed first when it has expired.
 pub async fn ensure_ms_access(
     auth: &mut HashMap<String, String>,
@@ -260,10 +267,8 @@ pub(crate) async fn ensure_ms_access_at(
     authority: &str,
     auth: &mut HashMap<String, String>,
 ) -> Result<String, ConnectorError> {
-    if let (Some(at), Some(exp_at)) = (auth.get("access_token"), auth.get("expires_at")) {
-        if exp_at.parse::<i64>().unwrap_or(0) > now_epoch() {
-            return Ok(at.clone());
-        }
+    if let Some(token) = live_ms_access(auth) {
+        return Ok(token.clone());
     }
     let refresh_token = auth
         .get("refresh_token")

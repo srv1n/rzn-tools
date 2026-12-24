@@ -19,7 +19,7 @@ Treat each connector as a direct path to its source. A tool can read private dat
 
 `rzn-tools setup` stores connector fields in `auth.json` under the operating system config directory. Unix systems set file mode `0600`. A save locks `auth.json.lock` and replaces the file whole, so two processes can save at once. If `auth.json` cannot be read, a save fails and leaves it as it is: repair it, or move it away to start again.
 
-X (`x`) replaces an expired OAuth 2.0 token by itself only when its refresh token came from `auth.json`: it saves the new pair there before using it. A host that supplies its own X tokens calls `refresh_oauth2` and saves the pair it returns.
+X (`x`) replaces an expired OAuth 2.0 token by itself only when its refresh token came from `auth.json`: it saves the new pair there before using it. Processes that share `auth.json` refresh one at a time, under `auth.json.refresh.lock`, and read the file again first; a login saved during a refresh is kept. A host that supplies its own X tokens calls `refresh_oauth2` and saves the pair it returns.
 
 Microsoft Graph (`microsoft-graph`) uses the login it was given, by a profile or a host, before the stored default one. A refreshed token is saved only under the stored login it came from.
 

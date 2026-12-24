@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
-use crate::auth_store::{AuthStore, FileAuthStore};
+use crate::auth_store::{AuthStore, FileAuthStore, RefreshLock, REFRESH_TIMEOUT};
 use crate::capabilities::{ConnectorConfigSchema, Field, FieldType};
 use crate::error::ConnectorError;
 use crate::http::{Egress, HttpClient};
@@ -52,8 +52,8 @@ struct OAuth2State {
     expires_at: Option<String>,
     scope: Option<String>,
     token_type: Option<String>,
-    /// A refreshed pair that the auth store has not taken yet.
-    unsaved: bool,
+    /// The refresh token this pair replaced, until the auth store has taken the pair.
+    replaces: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,7 +171,7 @@ impl XApiConnector {
                 expires_at: oauth2_expires_at.clone(),
                 scope: oauth2_scope.clone(),
                 token_type: oauth2_token_type.clone(),
-                unsaved: false,
+                replaces: None,
             }),
             refreshing: tokio::sync::Mutex::new(()),
             store,
@@ -824,20 +824,31 @@ impl XApiConnector {
     /// Makes the access token usable: refreshes an expired one, once however many calls wait, and
     /// saves the new pair before any of them uses it.
     async fn ensure_fresh_oauth2(&self) -> Result<(), ConnectorError> {
-        if !self.oauth2_expired() && !self.oauth2_snapshot().unsaved {
+        if !self.oauth2_expired() && self.oauth2_snapshot().replaces.is_none() {
             return Ok(());
         }
         let _one = self.refreshing.lock().await;
-        if self.oauth2_snapshot().unsaved {
+        if self.oauth2_snapshot().replaces.is_some() {
             self.save_oauth2_state()?;
         }
         if self.oauth2_expired() && self.oauth2_refreshable() {
+            let _across_processes = self.lock_stored_refresh().await?;
             self.adopt_stored_oauth2();
             if self.oauth2_expired() {
                 self.request_oauth2_refresh().await?;
             }
         }
         Ok(())
+    }
+
+    /// Keeps other processes from refreshing the stored pair. A host's own pair needs no lock.
+    async fn lock_stored_refresh(&self) -> Result<Option<RefreshLock>, ConnectorError> {
+        if self.store_key.is_none() {
+            return Ok(None);
+        }
+        let lock = self.store.lock_refresh().await;
+        lock.map(Some)
+            .map_err(|e| ConnectorError::Other(format!("X OAuth2 tokens were not refreshed: {e}")))
     }
 
     /// Takes the stored pair when another process has refreshed it since this one read it.
@@ -856,14 +867,14 @@ impl XApiConnector {
             expires_at: field("oauth2_expires_at"),
             scope: field("oauth2_scope"),
             token_type: field("oauth2_token_type"),
-            unsaved: false,
+            replaces: None,
         });
     }
 
     /// Saves the tokens under the key they came from. A pair no store holds is the host's to save.
     fn save_oauth2_state(&self) -> Result<(), ConnectorError> {
         let mut state = self.oauth2_snapshot();
-        if let Some(key) = &self.store_key {
+        if let (Some(key), Some(spent)) = (&self.store_key, &state.replaces) {
             let mut fields = AuthDetails::new();
             for (name, value) in [
                 ("oauth2_access_token", &state.access_token),
@@ -878,13 +889,18 @@ impl XApiConnector {
             // Blank when X gave none, so that the old time does not stay.
             let expires_at = state.expires_at.clone().unwrap_or_default();
             fields.insert("oauth2_expires_at".to_string(), expires_at);
-            self.store.merge(key, &fields).map_err(|e| {
+            let spent = ("oauth2_refresh_token", spent.as_str());
+            let saved = self.store.save_refreshed(key, spent, &fields);
+            let saved = saved.map_err(|e| {
                 ConnectorError::Other(format!(
                     "X gave new OAuth2 tokens, but they could not be saved: {e}"
                 ))
             })?;
+            if !saved {
+                tracing::warn!("the stored X login changed during a refresh, and was kept");
+            }
         }
-        state.unsaved = false;
+        state.replaces = None;
         self.write_oauth2_state(state);
         Ok(())
     }
@@ -892,6 +908,7 @@ impl XApiConnector {
     /// The `refresh_oauth2` tool: refreshes whether or not the token has expired.
     async fn refresh_oauth2_access_token(&self) -> Result<Value, ConnectorError> {
         let _one = self.refreshing.lock().await;
+        let _across_processes = self.lock_stored_refresh().await?;
         self.adopt_stored_oauth2();
         self.request_oauth2_refresh().await
     }
@@ -904,6 +921,7 @@ impl XApiConnector {
                 "Missing oauth2_refresh_token for X OAuth2 refresh".to_string(),
             )
         })?;
+        let spent = refresh_token.clone();
         let client_id = self.client_id.clone().ok_or_else(|| {
             ConnectorError::Authentication("Missing client_id for X OAuth2 refresh".to_string())
         })?;
@@ -922,6 +940,7 @@ impl XApiConnector {
         let response = self
             .client
             .post(&self.token_url)
+            .timeout(REFRESH_TIMEOUT)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .form(&form)
             .send()
@@ -977,7 +996,7 @@ impl XApiConnector {
             expires_at: expires_at.clone(),
             scope: scope.clone(),
             token_type: token_type.clone(),
-            unsaved: true,
+            replaces: Some(spent),
         });
         self.save_oauth2_state()?;
 
@@ -1234,7 +1253,7 @@ impl Connector for XApiConnector {
             expires_at: self.oauth2_expires_at.clone(),
             scope: self.oauth2_scope.clone(),
             token_type: self.oauth2_token_type.clone(),
-            unsaved: false,
+            replaces: None,
         });
         self.store_key = Self::find_store_key(&self.store, self.oauth2_refresh_token.as_ref());
         self.client_id = details
@@ -3544,6 +3563,45 @@ mod tests {
         // `other` still holds the spent pair, and must not send it.
         me(&other).await.unwrap();
         assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Each connector opens the lock file itself, as two processes do.
+    #[tokio::test]
+    async fn two_processes_with_the_same_expired_token_send_one_refresh() {
+        let (url, refreshes) = serve_x("first").await;
+        let file = StoreFile::new("first");
+        let (x, other) = (file.connector(&url).await, file.connector(&url).await);
+        let (a, b) = tokio::join!(me(&x), me(&other));
+        assert_eq!((a.unwrap(), b.unwrap()), ("7".into(), "7".into()));
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for one in [&x, &other] {
+            let held = one.oauth2_snapshot().refresh_token;
+            assert_eq!(held.as_deref(), Some("refresh-1"));
+        }
+    }
+
+    /// One thread runs the refresh and the save, so a save that waited for it would never end.
+    #[tokio::test]
+    async fn a_save_during_a_refresh_goes_through_and_a_new_login_is_kept() {
+        for (key, field) in [("slack", "token"), ("x::work", "oauth2_refresh_token")] {
+            let (url, refreshes) = serve_x("first").await;
+            let file = StoreFile::new("first");
+            let x = file.connector(&url).await;
+            let saved = AuthDetails::from_iter([(field.to_string(), "new".to_string())]);
+            let save = async {
+                while refreshes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                file.store().save(key, &saved).unwrap();
+                assert!(x.oauth2_expired(), "the refresh had ended before the save");
+            };
+            let (answer, ()) = tokio::join!(me(&x), save);
+            answer.unwrap();
+            assert_eq!(file.store().load(key), Some(saved));
+            let stored = file.store().load("x::work").unwrap();
+            let expected = if key == "slack" { "refresh-1" } else { "new" };
+            assert_eq!(stored["oauth2_refresh_token"], expected);
+        }
     }
 
     #[tokio::test]

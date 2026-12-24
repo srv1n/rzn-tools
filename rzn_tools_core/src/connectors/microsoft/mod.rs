@@ -17,7 +17,7 @@ use crate::http::Egress;
 use crate::utils::{collect_paginated_with_cursor, structured_result_with_text, Page};
 use crate::Connector;
 use crate::{
-    auth_store::{AuthStore, FileAuthStore},
+    auth_store::{AuthStore, FileAuthStore, REFRESH_TIMEOUT},
     oauth,
 };
 #[allow(unused_imports)]
@@ -37,6 +37,13 @@ pub struct GraphConnector {
 
 fn has_login(auth: &AuthDetails) -> bool {
     auth.contains_key("access_token") || auth.contains_key("refresh_token")
+}
+
+fn login_fields(auth: &AuthDetails) -> AuthDetails {
+    TOKEN_FIELDS
+        .iter()
+        .filter_map(|name| Some((name.to_string(), auth.get(*name)?.clone())))
+        .collect()
 }
 
 impl GraphConnector {
@@ -66,30 +73,46 @@ impl GraphConnector {
                 "Microsoft Graph auth not configured".into(),
             ));
         }
-        let before = auth.clone();
-        let token = oauth::ensure_ms_access_at(&self.authority, &mut auth).await?;
-        if auth == before {
-            return Ok(token);
+        if let Some(token) = oauth::live_ms_access(&auth) {
+            return Ok(token.clone());
         }
 
-        let tokens: AuthDetails = TOKEN_FIELDS
-            .iter()
-            .filter_map(|name| Some((name.to_string(), auth.get(*name)?.clone())))
-            .collect();
         let key = if own_login {
-            for (k, v) in tokens.iter() {
-                own.insert(k.clone(), v.clone());
-            }
             // None: a host or an unsaved login gave it, and it stays out of the store.
             self.store.find_key(self.name(), |stored| {
-                stored.get("refresh_token") == before.get("refresh_token")
+                stored.get("refresh_token") == auth.get("refresh_token")
             })
         } else {
             Some(self.name().to_string())
         };
-        if let Some(key) = key {
-            // Not fatal: Microsoft leaves the old refresh token valid, so the next run can use it.
-            if let Err(error) = self.store.merge(&key, &tokens) {
+        // A lock or a save that fails is not fatal: Microsoft leaves the old refresh token valid.
+        let mut _across_processes = None;
+        if let Some(key) = &key {
+            match self.store.lock_refresh().await {
+                Ok(lock) => _across_processes = Some(lock),
+                Err(error) => tracing::warn!(%error, "refreshing Microsoft Graph without the lock"),
+            }
+            // Another process may have refreshed it since.
+            if let Some(stored) = self.store.load(key) {
+                for (k, v) in login_fields(&stored).iter() {
+                    auth.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let before = auth.clone();
+        let refresh = oauth::ensure_ms_access_at(&self.authority, &mut auth);
+        let token = tokio::time::timeout(REFRESH_TIMEOUT, refresh)
+            .await
+            .map_err(|_| ConnectorError::Other("Microsoft's token endpoint timed out".into()))??;
+        let tokens = login_fields(&auth);
+        if own_login {
+            for (k, v) in tokens.iter() {
+                own.insert(k.clone(), v.clone());
+            }
+        }
+        if let (Some(key), Some(spent), true) = (key, before.get("refresh_token"), auth != before) {
+            let spent = ("refresh_token", spent.as_str());
+            if let Err(error) = self.store.save_refreshed(&key, spent, &tokens) {
                 tracing::warn!(%error, "refreshed Microsoft Graph tokens were not saved");
             }
         }
@@ -1077,6 +1100,26 @@ mod oauth_tests {
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(dir.token("microsoft-graph").unwrap(), "stored.new");
+    }
+
+    #[tokio::test]
+    async fn two_processes_with_the_same_expired_login_send_one_refresh() {
+        let (url, count) = serve_tokens().await;
+        let dir = Dir::new();
+        let store = dir.store();
+        store
+            .save("microsoft-graph::work", &login("work."))
+            .unwrap();
+        let (one, other) = (
+            dir.connector(&url, login("work.")),
+            dir.connector(&url, login("work.")),
+        );
+        let (a, b) = tokio::join!(one.access_token(), other.access_token());
+        assert_eq!(
+            (a.unwrap(), b.unwrap()),
+            ("work.new".into(), "work.new".into())
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

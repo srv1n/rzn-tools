@@ -92,6 +92,18 @@ pub struct FileAuthStore {
     path: std::path::PathBuf,
 }
 
+/// How long one refresh request may take. It holds the refresh lock.
+#[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
+pub(crate) const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Long enough for a refresh that runs into its timeout, and one more after it.
+#[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(70);
+
+/// See [`FileAuthStore::lock_refresh`]. Dropping it, or the death of the process, lets go.
+#[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
+pub(crate) struct RefreshLock(#[allow(dead_code)] Option<std::fs::File>);
+
 impl FileAuthStore {
     pub fn new_default() -> Self {
         let dir = config_dir();
@@ -122,17 +134,56 @@ impl FileAuthStore {
             .min()
     }
 
-    /// Sets some fields of one stored key and keeps its others.
+    /// Puts a refreshed login's fields in one stored key and keeps its others. Answers `false`,
+    /// and changes nothing, when the key no longer holds the refresh token that was `spent`:
+    /// somebody signed in again, or out, in the meantime.
     #[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
-    pub(crate) fn merge(&self, key: &str, fields: &AuthDetails) -> Result<(), StoreError> {
+    pub(crate) fn save_refreshed(
+        &self,
+        key: &str,
+        (token_field, spent): (&str, &str),
+        fields: &AuthDetails,
+    ) -> Result<bool, StoreError> {
         self.update(|map| {
-            let details = map.entry(key.to_string()).or_default();
+            let stored = map.get_mut(key);
+            let Some(details) =
+                stored.filter(|d| d.get(token_field).map(String::as_str) == Some(spent))
+            else {
+                return false;
+            };
             for (name, value) in fields.iter() {
                 details.insert(name.clone(), value.clone());
             }
             true
         })
-        .map(|_| ())
+    }
+
+    /// Waits until no other process or connector refreshes a login of this store. Hold the answer
+    /// across the reread, the request and the save. This lock is not the one saves take, so a slow
+    /// refresh stops no save, and the wait gives its thread back.
+    #[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
+    pub(crate) async fn lock_refresh(&self) -> Result<RefreshLock, StoreError> {
+        if invocation_auth().is_some() {
+            return Ok(RefreshLock(None));
+        }
+        let file = self.open_lock(".refresh.lock")?;
+        let give_up = tokio::time::Instant::now() + REFRESH_LOCK_WAIT;
+        loop {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(RefreshLock(Some(file))),
+                Err(fs4::TryLockError::Error(e)) => {
+                    return Err(StoreError::Persist(format!("refresh lock: {e}")))
+                }
+                Err(fs4::TryLockError::WouldBlock) if tokio::time::Instant::now() >= give_up => {
+                    return Err(StoreError::Unavailable(
+                        "another process is still refreshing a login; try again".to_string(),
+                    ))
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                }
+            }
+        }
     }
 
     /// Returns the path to the auth config file
@@ -262,22 +313,24 @@ impl FileAuthStore {
                 .map_err(|e| StoreError::Persist(format!("lock poisoned: {e}")))?;
             return Ok(change(&mut map));
         }
-        let lock_path = self.beside(".lock");
-        let failed = |what: &str, e: std::io::Error| StoreError::Persist(format!("{what}: {e}"));
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| failed("open lock", e))?;
         // Held until `lock` is dropped; the system drops it for a process that dies.
-        fs4::FileExt::lock(&lock).map_err(|e| failed("lock", e))?;
+        let lock = self.open_lock(".lock")?;
+        fs4::FileExt::lock(&lock).map_err(|e| StoreError::Persist(format!("lock: {e}")))?;
         let mut map = self.read_file()?;
         let changed = change(&mut map);
         if changed {
             self.replace_file(&map)?;
         }
         Ok(changed)
+    }
+
+    fn open_lock(&self, suffix: &str) -> Result<std::fs::File, StoreError> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.beside(suffix))
+            .map_err(|e| StoreError::Persist(format!("open lock: {e}")))
     }
 
     /// Writes a new file beside the old one and renames it over it. Call it under the lock.
