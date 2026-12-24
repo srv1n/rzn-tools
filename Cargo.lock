@@ -5170,6 +5170,7 @@ name = "rzn_tools_cli"
 version = "0.2.19"
 dependencies = [
  "arboard",
+ "async-trait",
  "clap",
  "comfy-table",
  "crossterm 0.29.0",

@@ -41,10 +41,21 @@ struct IngestSourceConfig {
     cadence_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_cursor: Option<String>,
+    /// Runs in a row that read nothing from `last_cursor`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cursor_failures: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_run_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
+}
+
+/// A source may stop accepting a saved cursor. After this many failed runs the next one starts
+/// without it; items already stored are skipped. One failure can be the network's.
+const MAX_CURSOR_FAILURES: u32 = 2;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn default_true() -> bool {
@@ -283,6 +294,7 @@ async fn add_source(
         enabled,
         cadence_seconds,
         last_cursor: existing_cursor,
+        cursor_failures: 0,
         last_run_at: existing_last_run,
         last_error: existing_last_error,
     };
@@ -467,6 +479,8 @@ async fn run_ingest_source(
     let mut last_error: Option<String> = None;
     let mut cursor = source.last_cursor.clone();
     let mut saw_success = false;
+    // A full disk says nothing about the cursor.
+    let mut store_failed = false;
 
     while pages < max_pages {
         let args = build_args(&source.default_args, &source.args, cursor.as_deref());
@@ -496,6 +510,7 @@ async fn run_ingest_source(
                                     blocks += block_count;
                                 }
                                 Err(err) => {
+                                    store_failed = true;
                                     last_error = Some(err.to_string());
                                     break;
                                 }
@@ -532,6 +547,7 @@ async fn run_ingest_source(
                                     saw_success = true;
                                 }
                                 Err(err) => {
+                                    store_failed = true;
                                     last_error = Some(err.to_string());
                                     break;
                                 }
@@ -559,6 +575,14 @@ async fn run_ingest_source(
     source.last_run_at = Some(now_rfc3339());
     if saw_success {
         source.last_cursor = cursor.clone();
+        source.cursor_failures = 0;
+    } else if last_error.is_some() && !store_failed && source.last_cursor.is_some() {
+        source.cursor_failures += 1;
+        if source.cursor_failures >= MAX_CURSOR_FAILURES {
+            source.last_cursor = None;
+            source.cursor_failures = 0;
+            cursor = None;
+        }
     }
     source.last_error = last_error.clone();
 
@@ -950,6 +974,7 @@ fn truncate_text(text: &str, max_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rzn_tools_core::error::ConnectorError;
 
     #[test]
     fn merges_args_and_cursor() {
@@ -965,6 +990,94 @@ mod tests {
             args.get("output_format").and_then(|v| v.as_str()),
             Some("item_v2")
         );
+    }
+
+    /// Refuses `dead` always and `flaky` once, and gives an empty last page otherwise. The page
+    /// after `flaky` has a next cursor.
+    struct FakeSource(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    #[async_trait::async_trait]
+    impl rzn_tools_core::Connector for FakeSource {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn description(&self) -> &'static str {
+            "fake"
+        }
+        async fn list_tools(
+            &self,
+            _: Option<rzn_tools_core::PaginatedRequestParam>,
+        ) -> std::result::Result<rzn_tools_core::ListToolsResult, ConnectorError> {
+            Ok(rzn_tools_core::ListToolsResult {
+                tools: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParam,
+        ) -> std::result::Result<rzn_tools_core::CallToolResult, ConnectorError> {
+            let args = request.arguments.unwrap_or_default();
+            let cursor = args.get("cursor").and_then(Value::as_str);
+            let mut asked = self.0.lock().unwrap();
+            asked.push(cursor.map(str::to_string));
+            let next = match cursor {
+                Some("flaky") if asked.len() > 1 => Some("next"),
+                None => None,
+                Some(_) => return Err(ConnectorError::Other("refused".into())),
+            };
+            let listing = rzn_tools_core::item::Listing::Feed;
+            let page = ItemsPage::new(Vec::new(), next.map(str::to_string), listing);
+            rzn_tools_core::utils::structured_result_with_text(&page, None)
+        }
+    }
+
+    /// Runs one source, one page a run, and saves its settings between runs. Answers the cursors
+    /// asked for, and the settings after each run.
+    async fn runs(cursor: &str, count: usize) -> (Vec<Option<String>>, Vec<IngestSourceConfig>) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ProviderRegistry::new();
+        registry.register_provider(Box::new(FakeSource(asked.clone())));
+        let server = McpServer::new(std::sync::Arc::new(tokio::sync::Mutex::new(registry)));
+        let dir = std::env::temp_dir().join(format!("rzn-ingest-{}-{cursor}", std::process::id()));
+        let mut index = IndexWriter::new(dir.clone()).unwrap();
+        let mut source: IngestSourceConfig = serde_json::from_value(json!({
+            "id": "fake", "connector": "fake", "display_name": "Fake", "tool": "fake/list",
+            "auth_required": false, "last_cursor": cursor,
+        }))
+        .unwrap();
+        let mut after = Vec::new();
+        for _ in 0..count {
+            run_ingest_source(&server, &mut source, 1, None, &mut index).await;
+            source = serde_json::from_value(serde_json::to_value(&source).unwrap()).unwrap();
+            after.push(source.clone());
+        }
+        let _ = fs::remove_dir_all(dir);
+        let asked = asked.lock().unwrap().clone();
+        (asked, after)
+    }
+
+    #[tokio::test]
+    async fn a_cursor_that_is_always_refused_is_dropped_after_two_runs() {
+        let (asked, after) = runs("dead", 3).await;
+        let dead = Some("dead".to_string());
+        assert_eq!(asked, [dead.clone(), dead.clone(), None]);
+        assert_eq!(after[0].last_cursor, dead);
+        assert!(after[1].last_error.is_some());
+        assert_eq!(after[2].last_error, None);
+    }
+
+    #[tokio::test]
+    async fn one_failed_run_keeps_the_cursor_and_a_success_resets_the_count() {
+        let (asked, after) = runs("flaky", 2).await;
+        let flaky = Some("flaky".to_string());
+        assert_eq!(asked, [flaky.clone(), flaky.clone()]);
+        assert_eq!(
+            (&after[0].last_cursor, after[0].cursor_failures),
+            (&flaky, 1)
+        );
+        assert_eq!(after[1].last_cursor.as_deref(), Some("next"));
+        assert_eq!(after[1].cursor_failures, 0);
     }
 
     #[test]

@@ -86,6 +86,8 @@ rzn-tools ingest run --help
 ```
 
 An ingest run stores items, blocks, cursors, and seen IDs. It can run once or on an interval.
+When two runs in a row read nothing from a saved cursor, the next run starts without it; items already
+stored are skipped.
 
 ## Assets and usage
 
