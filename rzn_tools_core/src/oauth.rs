@@ -22,6 +22,22 @@ pub struct OAuthTokens {
     pub token_type: Option<String>,
 }
 
+/// The tokens in a token endpoint's successful answer. One without an access token is an error, or
+/// an empty token would be stored as a good one. The answer itself can hold secrets.
+fn parse_tokens(answer: &serde_json::Value) -> Result<OAuthTokens, ConnectorError> {
+    let text = |name: &str| answer.get(name)?.as_str().map(str::to_string);
+    let access_token = text("access_token").filter(|token| !token.trim().is_empty());
+    Ok(OAuthTokens {
+        access_token: access_token.ok_or_else(|| {
+            ConnectorError::Authentication("the token answer has no access_token".to_string())
+        })?,
+        refresh_token: text("refresh_token"),
+        expires_in: answer.get("expires_in").and_then(|i| i.as_i64()),
+        scope: text("scope"),
+        token_type: text("token_type"),
+    })
+}
+
 pub async fn ms_device_authorize(
     tenant_id: &str,
     client_id: &str,
@@ -78,8 +94,17 @@ pub async fn ms_device_poll(
     client_id: &str,
     device_code: &str,
 ) -> Result<OAuthTokens, ConnectorError> {
+    ms_device_poll_at(MS_AUTHORITY, tenant_id, client_id, device_code).await
+}
+
+async fn ms_device_poll_at(
+    authority: &str,
+    tenant_id: &str,
+    client_id: &str,
+    device_code: &str,
+) -> Result<OAuthTokens, ConnectorError> {
     let url = format!(
-        "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+        "{authority}/{}/oauth2/v2.0/token",
         if tenant_id.is_empty() {
             "common"
         } else {
@@ -112,22 +137,7 @@ pub async fn ms_device_poll(
             v
         )));
     }
-    Ok(OAuthTokens {
-        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-        refresh_token: v
-            .get("refresh_token")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        expires_in: v.get("expires_in").and_then(|i| i.as_i64()),
-        scope: v
-            .get("scope")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        token_type: v
-            .get("token_type")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-    })
+    parse_tokens(&v)
 }
 
 pub async fn google_device_authorize(
@@ -180,7 +190,15 @@ pub async fn google_device_poll(
     client_secret: Option<&str>,
     device_code: &str,
 ) -> Result<OAuthTokens, ConnectorError> {
-    let url = "https://oauth2.googleapis.com/token";
+    google_device_poll_at(GOOGLE_TOKEN_URL, client_id, client_secret, device_code).await
+}
+
+async fn google_device_poll_at(
+    url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    device_code: &str,
+) -> Result<OAuthTokens, ConnectorError> {
     let mut body = vec![
         (
             "grant_type",
@@ -212,22 +230,7 @@ pub async fn google_device_poll(
             v
         )));
     }
-    Ok(OAuthTokens {
-        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-        refresh_token: v
-            .get("refresh_token")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        expires_in: v.get("expires_in").and_then(|i| i.as_i64()),
-        scope: v
-            .get("scope")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        token_type: v
-            .get("token_type")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-    })
+    parse_tokens(&v)
 }
 use std::collections::HashMap;
 fn now_epoch() -> i64 {
@@ -349,22 +352,7 @@ async fn ms_refresh_token_at(
             v
         )));
     }
-    Ok(OAuthTokens {
-        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-        refresh_token: v
-            .get("refresh_token")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        expires_in: v.get("expires_in").and_then(|i| i.as_i64()),
-        scope: v
-            .get("scope")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        token_type: v
-            .get("token_type")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-    })
+    parse_tokens(&v)
 }
 
 pub(crate) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -411,20 +399,67 @@ pub(crate) async fn google_refresh_token_at(
             v
         )));
     }
-    Ok(OAuthTokens {
-        access_token: v["access_token"].as_str().unwrap_or_default().to_string(),
-        refresh_token: v
-            .get("refresh_token")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        expires_in: v.get("expires_in").and_then(|i| i.as_i64()),
-        scope: v
-            .get("scope")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        token_type: v
-            .get("token_type")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-    })
+    parse_tokens(&v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers every request with 200 and `body`.
+    async fn serve(body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = String::new();
+                let mut buffer = [0u8; 4096];
+                // Every form here ends in this value.
+                while !request.ends_with("last") {
+                    match stream.read(&mut buffer).await {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                        _ => break,
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    async fn all_four(url: &str) -> [Result<OAuthTokens, ConnectorError>; 4] {
+        [
+            ms_device_poll_at(url, "", "client", "last").await,
+            ms_refresh_token_at(url, "", "client", None, "last").await,
+            google_device_poll_at(url, "client", None, "last").await,
+            google_refresh_token_at(url, "client", None, "last").await,
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_token_answer_without_an_access_token_is_an_error() {
+        for body in [
+            r#"{"refresh_token":"s3cret","expires_in":3600}"#,
+            r#"{"access_token":"","refresh_token":"s3cret","expires_in":3600}"#,
+        ] {
+            for answer in all_four(&serve(body).await).await {
+                let error = answer.unwrap_err();
+                assert!(
+                    matches!(error, ConnectorError::Authentication(_)),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("access_token"), "{error}");
+                assert!(!error.to_string().contains("s3cret"), "{error}");
+            }
+        }
+        let url = serve(r#"{"access_token":"good","expires_in":3600}"#).await;
+        for answer in all_four(&url).await {
+            assert_eq!(answer.unwrap().access_token, "good");
+        }
+    }
 }
