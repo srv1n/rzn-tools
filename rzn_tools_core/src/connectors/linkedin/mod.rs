@@ -560,6 +560,17 @@ impl LinkedInConnector {
         }))
     }
 
+    /// Whether the token endpoint refused the refresh token itself. LinkedIn documents this as a
+    /// 400 `invalid_request` whose description says so, not as `invalid_grant`.
+    fn grant_refused(status: StatusCode, payload: &Value) -> bool {
+        let field = |name: &str| payload.get(name).and_then(Value::as_str).unwrap_or("");
+        let description = field("error_description").to_lowercase();
+        matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)
+            && (field("error") == "invalid_grant"
+                || description.contains("expired")
+                || description.contains("revoked"))
+    }
+
     async fn refresh_access_token_internal(&self) -> Result<String, ConnectorError> {
         let auth = self.auth_snapshot().await;
         let refresh_token = auth
@@ -600,9 +611,15 @@ impl LinkedInConnector {
         let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body }));
 
         if !status.is_success() {
-            return Err(Self::reauth_required(format!(
-                "LinkedIn refresh failed with HTTP {status}: {payload}"
-            )));
+            let message = format!("LinkedIn refresh failed with HTTP {status}: {payload}");
+            return Err(if Self::grant_refused(status, &payload) {
+                Self::reauth_required(message)
+            } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                // The stored tokens are kept, and may work the next time.
+                ConnectorError::Other(format!("{message}; try again later"))
+            } else {
+                ConnectorError::Authentication(message)
+            });
         }
 
         let tokens: RefreshResponse = serde_json::from_value(payload.clone()).map_err(|err| {
@@ -1746,6 +1763,55 @@ mod tests {
             .contains("\"source\":\"https://example.com\""));
         drop(requests);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_refresh_token_asks_the_member_to_authorize_again() {
+        let documented = r#"{"error":"invalid_request","error_description":"The provided authorization grant or refresh token is invalid, expired or revoked"}"#;
+        let missing = r#"{"error":"invalid_request","error_description":"A required parameter \"client_id\" is missing"}"#;
+        for (status_line, body, reauthorize, retry) in [
+            ("HTTP/1.1 503 Service Unavailable", "busy", false, true),
+            ("HTTP/1.1 429 Too Many Requests", "{}", false, true),
+            (
+                "HTTP/1.1 400 Bad Request",
+                r#"{"error":"invalid_grant"}"#,
+                true,
+                false,
+            ),
+            ("HTTP/1.1 400 Bad Request", documented, true, false),
+            ("HTTP/1.1 400 Bad Request", missing, false, false),
+        ] {
+            let (oauth_base, _, handle) = start_test_server(vec![TestResponse {
+                status_line,
+                headers: vec![],
+                body: body.to_string(),
+            }])
+            .await;
+            let auth = [
+                ("refresh_token", "refresh-token"),
+                ("client_id", "client-1"),
+                ("client_secret", "secret-1"),
+            ];
+            let auth = auth.map(|(k, v)| (k.to_string(), v.to_string()));
+            let connector = LinkedInConnector::new_with_base_urls(
+                auth.into_iter().collect(),
+                &oauth_base,
+                &oauth_base,
+                LINKEDIN_DISCOVERY_URL,
+            )
+            .await
+            .expect("connector");
+            let error = connector.refresh_access_token_internal().await.unwrap_err();
+            assert_eq!(
+                error.to_string().contains("reauth_required"),
+                reauthorize,
+                "{error}"
+            );
+            assert_eq!(matches!(error, ConnectorError::Other(_)), retry, "{error}");
+            let auth = connector.get_auth_details().await.expect("auth");
+            assert_eq!(auth["refresh_token"], "refresh-token");
+            handle.abort();
+        }
     }
 
     #[tokio::test]
