@@ -568,14 +568,7 @@ impl Connector for DriveConnector {
                 )?;
                 let tokens =
                     oauth::google_device_poll(client_id, client_secret, device_code).await?;
-                let mut auth = self.auth.clone();
-                auth.insert("access_token".to_string(), tokens.access_token.clone());
-                if let Some(r) = tokens.refresh_token.clone() {
-                    auth.insert("refresh_token".to_string(), r);
-                }
-                if let Some(e) = tokens.expires_in {
-                    auth.insert("expires_in".to_string(), e.to_string());
-                }
+                let auth = signed_in(&self.auth, client_id, client_secret, &tokens);
                 if crate::oauth_client::should_persist_tokens() {
                     let store = FileAuthStore::new_default();
                     let _ = store.save(self.name(), &auth);
@@ -648,5 +641,46 @@ impl Connector for DriveConnector {
                 },
             ],
         }
+    }
+}
+
+/// What to store for a finished device sign-in: the tokens, when they expire, and the app they
+/// were given to, which a refresh needs.
+fn signed_in(
+    before: &AuthDetails,
+    client_id: &str,
+    client_secret: Option<&str>,
+    tokens: &oauth::OAuthTokens,
+) -> AuthDetails {
+    let mut auth = before.clone();
+    auth.remove("expires_at");
+    oauth::apply_tokens(&mut auth, tokens);
+    auth.insert("client_id".to_string(), client_id.to_string());
+    if let Some(secret) = client_secret {
+        auth.insert("client_secret".to_string(), secret.to_string());
+    }
+    auth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_sign_in_is_stored_with_its_expiry_and_its_app() {
+        let tokens = oauth::OAuthTokens {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expires_in: Some(3600),
+            scope: None,
+            token_type: None,
+        };
+        let auth = signed_in(&AuthDetails::new(), "client", Some("secret"), &tokens);
+        let expires_at: i64 = auth["expires_at"].parse().unwrap();
+        let left = expires_at - chrono::Utc::now().timestamp();
+        assert!((3500..=3540).contains(&left), "{left}");
+        assert_eq!(auth["refresh_token"], "refresh");
+        assert_eq!(auth["client_id"], "client");
+        assert_eq!(auth["client_secret"], "secret");
     }
 }

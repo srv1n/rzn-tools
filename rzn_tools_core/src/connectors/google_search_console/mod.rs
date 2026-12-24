@@ -21,6 +21,7 @@ const GSC_URL_INSPECTION_ENDPOINT: &str =
 pub struct GoogleSearchConsoleConnector {
     client: HttpClient,
     auth: RwLock<AuthDetails>,
+    token_url: String,
 }
 
 impl GoogleSearchConsoleConnector {
@@ -31,6 +32,7 @@ impl GoogleSearchConsoleConnector {
         Ok(Self {
             client,
             auth: RwLock::new(auth),
+            token_url: oauth::GOOGLE_TOKEN_URL.to_string(),
         })
     }
 
@@ -69,12 +71,19 @@ impl GoogleSearchConsoleConnector {
                 if exp_at > Self::now_epoch() {
                     return Ok(access_token);
                 }
-            } else {
-                // If expiry is absent, assume it's usable (caller will get 401 if not).
+            } else if !Self::can_refresh(&auth) {
+                // It may still work, and nothing better can be had.
                 return Ok(access_token);
             }
         }
+        self.refresh_access_token(&auth).await
+    }
 
+    fn can_refresh(auth: &AuthDetails) -> bool {
+        auth.contains_key("refresh_token") && auth.contains_key("client_id")
+    }
+
+    async fn refresh_access_token(&self, auth: &AuthDetails) -> Result<String, ConnectorError> {
         let refresh_token = auth.get("refresh_token").cloned().ok_or_else(|| {
             ConnectorError::Authentication(
                 "Missing refresh_token. Run `rzn-tools setup google-search-console`.".to_string(),
@@ -87,18 +96,22 @@ impl GoogleSearchConsoleConnector {
         })?;
         let client_secret = auth.get("client_secret").cloned();
 
-        let tokens =
-            oauth::google_refresh_token(&client_id, client_secret.as_deref(), &refresh_token)
-                .await?;
+        let tokens = oauth::google_refresh_token_at(
+            &self.token_url,
+            &client_id,
+            client_secret.as_deref(),
+            &refresh_token,
+        )
+        .await?;
         let expires_at = tokens
             .expires_in
             .map(|exp| (Self::now_epoch() + exp - 60).to_string());
 
         let mut guard = self.auth.write().await;
         guard.insert("access_token".to_string(), tokens.access_token.clone());
-        if let Some(rt) = tokens.refresh_token {
-            guard.insert("refresh_token".to_string(), rt);
-        }
+        // The refreshed login is used from memory from now on, so it must be whole.
+        let refresh_token = tokens.refresh_token.unwrap_or(refresh_token);
+        guard.insert("refresh_token".to_string(), refresh_token);
         if let Some(exp_at) = expires_at {
             guard.insert("expires_at".to_string(), exp_at);
         }
@@ -111,78 +124,38 @@ impl GoogleSearchConsoleConnector {
     }
 
     async fn gsc_get(&self, url: &str) -> Result<Value, ConnectorError> {
-        let token = self.google_access_token().await?;
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(ConnectorError::HttpRequest)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(ConnectorError::HttpRequest)?;
-        let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        if !status.is_success() {
-            return Err(ConnectorError::Other(format!(
-                "Google Search Console API error {}: {}",
-                status, v
-            )));
-        }
-        Ok(v)
+        self.gsc_send(|client| client.get(url)).await
     }
 
     async fn gsc_post(&self, url: &str, body: &Value) -> Result<Value, ConnectorError> {
-        let token = self.google_access_token().await?;
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(body)
-            .send()
-            .await
-            .map_err(ConnectorError::HttpRequest)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(ConnectorError::HttpRequest)?;
-        let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        if !status.is_success() {
-            return Err(ConnectorError::Other(format!(
-                "Google Search Console API error {}: {}",
-                status, v
-            )));
-        }
-        Ok(v)
+        self.gsc_send(|client| client.post(url).json(body)).await
     }
 
     async fn gsc_put(&self, url: &str) -> Result<Value, ConnectorError> {
-        let token = self.google_access_token().await?;
-        let resp = self
-            .client
-            .put(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(ConnectorError::HttpRequest)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(ConnectorError::HttpRequest)?;
-        let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        if !status.is_success() {
-            return Err(ConnectorError::Other(format!(
-                "Google Search Console API error {}: {}",
-                status, v
-            )));
-        }
-        Ok(v)
+        self.gsc_send(|client| client.put(url)).await
     }
 
     async fn gsc_delete(&self, url: &str) -> Result<Value, ConnectorError> {
-        let token = self.google_access_token().await?;
-        let resp = self
-            .client
-            .delete(url)
-            .bearer_auth(token)
-            .send()
+        self.gsc_send(|client| client.delete(url)).await
+    }
+
+    /// Sends a request, and once more with a refreshed token when Google answers 401.
+    async fn gsc_send(
+        &self,
+        request: impl Fn(&HttpClient) -> reqwest::RequestBuilder,
+    ) -> Result<Value, ConnectorError> {
+        let send = |token: String| request(&self.client).bearer_auth(token).send();
+        let mut resp = send(self.google_access_token().await?)
             .await
             .map_err(ConnectorError::HttpRequest)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let auth = self.merged_auth().await;
+            if Self::can_refresh(&auth) {
+                resp = send(self.refresh_access_token(&auth).await?)
+                    .await
+                    .map_err(ConnectorError::HttpRequest)?;
+            }
+        }
         let status = resp.status();
         let text = resp.text().await.map_err(ConnectorError::HttpRequest)?;
         let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
@@ -929,5 +902,87 @@ impl Connector for GoogleSearchConsoleConnector {
                 },
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Google's token endpoint at `/token`, and an API that takes only the tokens given there.
+    /// Records each request's path and bearer token.
+    async fn serve_google() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = String::new();
+                let mut buffer = [0u8; 4096];
+                // The form's last field is the refresh token.
+                while !(request.starts_with("GET") && request.ends_with("\r\n\r\n")
+                    || request.ends_with("refresh_token=refresh"))
+                {
+                    match stream.read(&mut buffer).await {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                        _ => break,
+                    }
+                }
+                let (status, body, entry) = if request.starts_with("POST /token") {
+                    let body = r#"{"access_token":"fresh","expires_in":3600}"#;
+                    ("200 OK", body, "refresh")
+                } else if request.contains("Bearer fresh") {
+                    ("200 OK", r#"{"ok":true}"#, "api fresh")
+                } else {
+                    ("401 Unauthorized", "{}", "api spent")
+                };
+                log.lock().unwrap().push(entry.to_string());
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    async fn connector(url: &str, more: &[(&str, &str)]) -> GoogleSearchConsoleConnector {
+        let mut auth = vec![("access_token", "spent")];
+        auth.extend_from_slice(more);
+        let auth = auth.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let mut connector = GoogleSearchConsoleConnector::new(auth.collect())
+            .await
+            .unwrap();
+        connector.token_url = format!("{url}/token");
+        connector
+    }
+
+    const LOGIN: [(&str, &str); 2] = [("refresh_token", "refresh"), ("client_id", "client")];
+
+    #[tokio::test]
+    async fn a_token_without_an_expiry_is_refreshed_before_the_call() {
+        let (url, seen) = serve_google().await;
+        let google = connector(&url, &LOGIN).await;
+        for _ in 0..2 {
+            google.gsc_get(&url).await.unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), ["refresh", "api fresh", "api fresh"]);
+    }
+
+    #[tokio::test]
+    async fn a_401_is_answered_with_one_refresh_and_one_retry() {
+        let (url, seen) = serve_google().await;
+        let live = [LOGIN[0], LOGIN[1], ("expires_at", "99999999999")];
+        connector(&url, &live).await.gsc_get(&url).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["api spent", "refresh", "api fresh"]);
+
+        // Nothing to refresh with: the token is tried, and Google's answer is the error.
+        seen.lock().unwrap().clear();
+        let error = connector(&url, &[]).await.gsc_get(&url).await.unwrap_err();
+        assert!(error.to_string().contains("401"), "{error}");
+        assert_eq!(*seen.lock().unwrap(), ["api spent"]);
     }
 }

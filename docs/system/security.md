@@ -23,6 +23,8 @@ X (`x`) replaces an expired OAuth 2.0 token by itself only when its refresh toke
 
 Microsoft Graph (`microsoft-graph`) uses the login it was given, by a profile or a host, before the stored default one. A refreshed token is saved only under the stored login it came from.
 
+A Google device sign-in stores its expiry time and its OAuth client beside the tokens. Google Search Console (`google-search-console`) refreshes a token whose expiry is unknown, and once more when Google answers 401.
+
 The file is plain JSON. It is not encrypted.
 
 Some connectors also read environment variables. The accepted names are connector-specific. Check the connector source or config schema.

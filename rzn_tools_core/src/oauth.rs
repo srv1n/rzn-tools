@@ -367,12 +367,22 @@ async fn ms_refresh_token_at(
     })
 }
 
+pub(crate) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
 pub async fn google_refresh_token(
     client_id: &str,
     client_secret: Option<&str>,
     refresh_token: &str,
 ) -> Result<OAuthTokens, ConnectorError> {
-    let url = "https://oauth2.googleapis.com/token";
+    google_refresh_token_at(GOOGLE_TOKEN_URL, client_id, client_secret, refresh_token).await
+}
+
+pub(crate) async fn google_refresh_token_at(
+    url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<OAuthTokens, ConnectorError> {
     let mut body = vec![
         ("grant_type", "refresh_token".to_string()),
         ("client_id", client_id.to_string()),
