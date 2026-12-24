@@ -280,7 +280,7 @@ impl Connector for GraphConnector {
                     .unwrap_or("")
                     .to_string();
                 let token = self.access_token().await?;
-                let client = graph_rs_sdk::prelude::Graph::new(&token);
+                let client = Graph::new_async(&token);
                 let to_recipients: Vec<serde_json::Value> = to_list
                     .into_iter()
                     .map(|email| serde_json::json!({"emailAddress": {"address": email}}))
@@ -292,6 +292,7 @@ impl Connector for GraphConnector {
                     .messages()
                     .create_messages(&payload)
                     .send()
+                    .await
                     .map_err(|e| {
                         crate::error::ConnectorError::Other(format!(
                             "graph create draft error: {}",
@@ -307,7 +308,7 @@ impl Connector for GraphConnector {
                     ))?
                     .to_string();
                 if let Some(atts) = args.get("attachments").and_then(|v| v.as_array()) {
-                    let async_client = graph_rs_sdk::prelude::Graph::new_async(&token);
+                    let async_client = Graph::new_async(&token);
                     for a in atts {
                         let fp = a.get("file_path").and_then(|v| v.as_str());
                         let (file_path, size, name, mime) = if let Some(path) = fp {
@@ -410,6 +411,7 @@ impl Connector for GraphConnector {
                     .message(&message_id)
                     .send()
                     .send()
+                    .await
                     .map_err(|e| {
                         crate::error::ConnectorError::Other(format!(
                             "graph send draft error: {}",
@@ -459,7 +461,7 @@ impl Connector for GraphConnector {
                                     .await
                                     .map_err(ConnectorError::HttpRequest)?
                             } else {
-                                let client = Graph::new(&token);
+                                let client = Graph::new_async(&token);
                                 let resp = client
                                     .v1()
                                     .me()
@@ -467,6 +469,7 @@ impl Connector for GraphConnector {
                                     .list_messages()
                                     .top(&(per_page.to_string()))
                                     .send()
+                                    .await
                                     .map_err(|e| {
                                         ConnectorError::Other(format!("graph error: {}", e))
                                     })?;
@@ -577,7 +580,7 @@ impl Connector for GraphConnector {
                                     .await
                                     .map_err(ConnectorError::HttpRequest)?
                             } else {
-                                let client = Graph::new(&token);
+                                let client = Graph::new_async(&token);
                                 let resp = client
                                     .v1()
                                     .me()
@@ -585,6 +588,7 @@ impl Connector for GraphConnector {
                                     .list_events()
                                     .top(&(per_page.to_string()))
                                     .send()
+                                    .await
                                     .map_err(|e| {
                                         ConnectorError::Other(format!("graph error: {}", e))
                                     })?;
@@ -651,13 +655,14 @@ impl Connector for GraphConnector {
                     ConnectorError::InvalidParams("message_id is required".to_string()),
                 )?;
                 let token = self.access_token().await?;
-                let client = Graph::new(&token);
+                let client = Graph::new_async(&token);
                 let resp = client
                     .v1()
                     .me()
                     .message(message_id)
                     .get_messages()
                     .send()
+                    .await
                     .map_err(|e| ConnectorError::Other(format!("graph error: {}", e)))?;
                 let v: serde_json::Value = resp.into_body();
                 structured_result_with_text(&v, None)
@@ -686,7 +691,7 @@ impl Connector for GraphConnector {
                     .unwrap_or("")
                     .to_string();
                 let token = self.access_token().await?;
-                let client = Graph::new(&token);
+                let client = Graph::new_async(&token);
                 let to_recipients: Vec<serde_json::Value> = to_list
                     .into_iter()
                     .map(|email| json!({"emailAddress": {"address": email}}))
@@ -724,6 +729,7 @@ impl Connector for GraphConnector {
                     .me()
                     .send_mail(&payload)
                     .send()
+                    .await
                     .map_err(|e| ConnectorError::Other(format!("graph sendMail error: {}", e)))?;
                 structured_result_with_text(&json!({"status":"sent"}), None)
             }
@@ -746,7 +752,7 @@ impl Connector for GraphConnector {
                     .unwrap_or("")
                     .to_string();
                 let token = self.access_token().await?;
-                let client = Graph::new(&token);
+                let client = Graph::new_async(&token);
                 let to_recipients: Vec<serde_json::Value> = to_list
                     .into_iter()
                     .map(|email| json!({"emailAddress": {"address": email}}))
@@ -758,6 +764,7 @@ impl Connector for GraphConnector {
                     .messages()
                     .create_messages(&payload)
                     .send()
+                    .await
                     .map_err(|e| {
                         ConnectorError::Other(format!("graph create draft error: {}", e))
                     })?;
@@ -796,7 +803,7 @@ impl Connector for GraphConnector {
                 let size = bytes.len() as u64;
                 drop(bytes);
                 let token = self.access_token().await?;
-                let async_client = graph_rs_sdk::prelude::Graph::new_async(&token);
+                let async_client = Graph::new_async(&token);
                 let body = json!({"AttachmentItem": {"attachmentType": "file", "name": filename, "size": size, "contentType": mime_type}});
                 let mut session = async_client
                     .v1()
@@ -842,7 +849,7 @@ impl Connector for GraphConnector {
                     .map_err(|e| ConnectorError::Other(format!("stat file: {}", e)))?;
                 let size = meta.len();
                 let token = self.access_token().await?;
-                let async_client = graph_rs_sdk::prelude::Graph::new_async(&token);
+                let async_client = Graph::new_async(&token);
                 let name = filename.unwrap_or("attachment.bin");
                 let body = json!({"AttachmentItem": {"attachmentType": "file", "name": name, "size": size, "contentType": mime_type}});
                 let mut session = async_client
@@ -872,13 +879,14 @@ impl Connector for GraphConnector {
                     ConnectorError::InvalidParams("message_id is required".to_string()),
                 )?;
                 let token = self.access_token().await?;
-                let client = Graph::new(&token);
+                let client = Graph::new_async(&token);
                 client
                     .v1()
                     .me()
                     .message(message_id)
                     .send()
                     .send()
+                    .await
                     .map_err(|e| ConnectorError::Other(format!("graph send draft error: {}", e)))?;
                 structured_result_with_text(&json!({"status":"sent"}), None)
             }
