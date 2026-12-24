@@ -25,30 +25,74 @@ use graph_rs_sdk::http::traits::AsyncIterator;
 #[allow(unused_imports)]
 use graph_rs_sdk::http::NextSession;
 
-#[derive(Clone, Default)]
+/// The fields that belong to one login, and must not be mixed with another's.
+const TOKEN_FIELDS: [&str; 4] = ["access_token", "refresh_token", "expires_in", "expires_at"];
+
 pub struct GraphConnector {
-    auth: AuthDetails,
+    /// Held across a refresh, so that overlapping calls send one.
+    auth: tokio::sync::Mutex<AuthDetails>,
+    store: FileAuthStore,
+    authority: String,
+}
+
+fn has_login(auth: &AuthDetails) -> bool {
+    auth.contains_key("access_token") || auth.contains_key("refresh_token")
 }
 
 impl GraphConnector {
     pub async fn new(auth: AuthDetails) -> Result<Self, ConnectorError> {
-        Ok(Self { auth })
+        Ok(Self {
+            auth: tokio::sync::Mutex::new(auth),
+            store: FileAuthStore::new_default(),
+            authority: oauth::MS_AUTHORITY.to_string(),
+        })
     }
 
+    /// A usable access token. The login this connector was given wins over the stored default one,
+    /// which may be another account; a refreshed token goes back to where the login came from.
     async fn access_token(&self) -> Result<String, ConnectorError> {
-        let store = FileAuthStore::new_default();
-        let mut auth = store.load(self.name()).unwrap_or_else(|| self.auth.clone());
-        if !auth.contains_key("access_token") && !self.auth.contains_key("access_token") {
+        let mut own = self.auth.lock().await;
+        let own_login = has_login(&own);
+        let mut auth = own.clone();
+        if let Some(stored) = self.store.load(self.name()) {
+            for (k, v) in stored.iter() {
+                if !(own_login && TOKEN_FIELDS.contains(&k.as_str())) {
+                    auth.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if !has_login(&auth) {
             return Err(ConnectorError::Authentication(
                 "Microsoft Graph auth not configured".into(),
             ));
         }
-        // Merge self.auth over stored values
-        for (k, v) in self.auth.iter() {
-            auth.entry(k.clone()).or_insert(v.clone());
+        let before = auth.clone();
+        let token = oauth::ensure_ms_access_at(&self.authority, &mut auth).await?;
+        if auth == before {
+            return Ok(token);
         }
-        let token = crate::oauth::ensure_ms_access(&mut auth)?;
-        let _ = store.save(self.name(), &auth);
+
+        let tokens: AuthDetails = TOKEN_FIELDS
+            .iter()
+            .filter_map(|name| Some((name.to_string(), auth.get(*name)?.clone())))
+            .collect();
+        let key = if own_login {
+            for (k, v) in tokens.iter() {
+                own.insert(k.clone(), v.clone());
+            }
+            // None: a host or an unsaved login gave it, and it stays out of the store.
+            self.store.find_key(self.name(), |stored| {
+                stored.get("refresh_token") == before.get("refresh_token")
+            })
+        } else {
+            Some(self.name().to_string())
+        };
+        if let Some(key) = key {
+            // Not fatal: Microsoft leaves the old refresh token valid, so the next run can use it.
+            if let Err(error) = self.store.merge(&key, &tokens) {
+                tracing::warn!(%error, "refreshed Microsoft Graph tokens were not saved");
+            }
+        }
         Ok(token)
     }
 }
@@ -367,7 +411,7 @@ impl Connector for GraphConnector {
                     .map(str::to_string);
                 let token = self.access_token().await?;
 
-                let http = Egress::from_auth(&self.auth)?.client(|b| b)?;
+                let http = Egress::from_auth(&*self.auth.lock().await)?.client(|b| b)?;
                 let concise = !matches!(
                     args.get("response_format").and_then(|v| v.as_str()),
                     Some("detailed")
@@ -485,7 +529,7 @@ impl Connector for GraphConnector {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
 
-                let http = Egress::from_auth(&self.auth)?.client(|b| b)?;
+                let http = Egress::from_auth(&*self.auth.lock().await)?.client(|b| b)?;
                 let concise = !matches!(
                     args.get("response_format").and_then(|v| v.as_str()),
                     Some("detailed")
@@ -728,13 +772,7 @@ impl Connector for GraphConnector {
                     .map_err(|e| ConnectorError::Other(format!("write tmp: {}", e)))?;
                 let size = bytes.len() as u64;
                 drop(bytes);
-                let store = FileAuthStore::new_default();
-                let auth = store.load(self.name()).ok_or_else(|| {
-                    ConnectorError::Authentication("No tokens stored".to_string())
-                })?;
-                let token = auth.get("access_token").cloned().ok_or_else(|| {
-                    ConnectorError::Authentication("Missing access_token".to_string())
-                })?;
+                let token = self.access_token().await?;
                 let async_client = graph_rs_sdk::prelude::Graph::new_async(&token);
                 let body = json!({"AttachmentItem": {"attachmentType": "file", "name": filename, "size": size, "contentType": mime_type}});
                 let mut session = async_client
@@ -780,13 +818,7 @@ impl Connector for GraphConnector {
                 let meta = std::fs::metadata(file_path)
                     .map_err(|e| ConnectorError::Other(format!("stat file: {}", e)))?;
                 let size = meta.len();
-                let store = FileAuthStore::new_default();
-                let auth = store.load(self.name()).ok_or_else(|| {
-                    ConnectorError::Authentication("No tokens stored".to_string())
-                })?;
-                let token = auth.get("access_token").cloned().ok_or_else(|| {
-                    ConnectorError::Authentication("Missing access_token".to_string())
-                })?;
+                let token = self.access_token().await?;
                 let async_client = graph_rs_sdk::prelude::Graph::new_async(&token);
                 let name = filename.unwrap_or("attachment.bin");
                 let body = json!({"AttachmentItem": {"attachmentType": "file", "name": name, "size": size, "contentType": mime_type}});
@@ -816,13 +848,7 @@ impl Connector for GraphConnector {
                 let message_id = args.get("message_id").and_then(|v| v.as_str()).ok_or(
                     ConnectorError::InvalidParams("message_id is required".to_string()),
                 )?;
-                let store = FileAuthStore::new_default();
-                let auth = store.load(self.name()).ok_or_else(|| {
-                    ConnectorError::Authentication("No tokens stored".to_string())
-                })?;
-                let token = auth.get("access_token").cloned().ok_or_else(|| {
-                    ConnectorError::Authentication("Missing access_token".to_string())
-                })?;
+                let token = self.access_token().await?;
                 let client = Graph::new(&token);
                 client
                     .v1()
@@ -855,17 +881,19 @@ impl Connector for GraphConnector {
                     ConnectorError::InvalidParams("device_code is required".to_string()),
                 )?;
                 let tokens = oauth::ms_device_poll(tenant, client_id, device_code).await?;
-                let mut auth = self.auth.clone();
-                auth.insert("access_token".to_string(), tokens.access_token.clone());
-                if let Some(r) = tokens.refresh_token.clone() {
-                    auth.insert("refresh_token".to_string(), r);
-                }
-                if let Some(e) = tokens.expires_in {
-                    auth.insert("expires_in".to_string(), e.to_string());
-                }
                 if crate::oauth_client::should_persist_tokens() {
-                    let store = FileAuthStore::new_default();
-                    let _ = store.save(self.name(), &auth);
+                    let mut own = self.auth.lock().await;
+                    let mut auth = own.clone();
+                    oauth::apply_tokens(&mut auth, &tokens);
+                    // A refresh needs the app and tenant that this login was made with.
+                    auth.insert("client_id".to_string(), client_id.to_string());
+                    if !tenant.is_empty() {
+                        auth.insert("tenant_id".to_string(), tenant.to_string());
+                    }
+                    let _ = self.store.save(self.name(), &auth);
+                    if has_login(&own) {
+                        *own = auth;
+                    }
                 }
                 let text = serde_json::to_string(&tokens)?;
                 structured_result_with_text(&tokens, Some(text))
@@ -875,19 +903,18 @@ impl Connector for GraphConnector {
     }
 
     async fn get_auth_details(&self) -> Result<AuthDetails, ConnectorError> {
-        Ok(self.auth.clone())
+        Ok(self.auth.lock().await.clone())
     }
 
     async fn set_auth_details(&mut self, details: AuthDetails) -> Result<(), ConnectorError> {
-        self.auth = details;
+        *self.auth.get_mut() = details;
         Ok(())
     }
 
     async fn test_auth(&self) -> Result<(), ConnectorError> {
         // For now, require some hint of config to mark ready; else needs_auth.
-        let store = FileAuthStore::new_default();
-        let auth = store.load(self.name()).unwrap_or_default();
-        if auth.contains_key("access_token") || self.auth.contains_key("access_token") {
+        let stored = self.store.load(self.name()).unwrap_or_default();
+        if has_login(&stored) || has_login(&*self.auth.lock().await) {
             return Ok(());
         }
         Err(ConnectorError::Authentication(
@@ -949,5 +976,136 @@ impl Connector for GraphConnector {
                 },
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod oauth_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A token endpoint: refresh token `<who>` answers access token `<who>-new`.
+    async fn serve_tokens() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut request = String::new();
+                let mut buffer = [0u8; 4096];
+                // The refresh token is the form's last field, and ends in a dot.
+                while !request.ends_with('.') {
+                    match stream.read(&mut buffer).await {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                        _ => break,
+                    }
+                }
+                let who = request.rsplit("refresh_token=").next().unwrap();
+                let body = json!({"access_token": format!("{who}new"), "refresh_token": who,
+                    "expires_in": 3600})
+                .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (url, count)
+    }
+
+    fn login(who: &str) -> AuthDetails {
+        [
+            ("access_token", "spent"),
+            ("refresh_token", who),
+            ("expires_at", "1"),
+            ("client_id", "client"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into_iter()
+        .collect()
+    }
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("rzn-graph-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self) -> FileAuthStore {
+            FileAuthStore::at(self.0.join("auth.json"))
+        }
+
+        fn token(&self, key: &str) -> Option<String> {
+            self.store().load(key)?.get("access_token").cloned()
+        }
+
+        fn connector(&self, authority: &str, auth: AuthDetails) -> GraphConnector {
+            GraphConnector {
+                auth: tokio::sync::Mutex::new(auth),
+                store: self.store(),
+                authority: authority.to_string(),
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_stored_login_is_refreshed_once_and_saved() {
+        let (url, count) = serve_tokens().await;
+        let dir = Dir::new();
+        let store = dir.store();
+        store.save("microsoft-graph", &login("stored.")).unwrap();
+        let graph = dir.connector(&url, AuthDetails::new());
+        let (a, b) = tokio::join!(graph.access_token(), graph.access_token());
+        assert_eq!(
+            (a.unwrap(), b.unwrap()),
+            ("stored.new".into(), "stored.new".into())
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(dir.token("microsoft-graph").unwrap(), "stored.new");
+    }
+
+    #[tokio::test]
+    async fn a_named_profile_does_not_use_or_overwrite_the_default_account() {
+        let (url, count) = serve_tokens().await;
+        let dir = Dir::new();
+        let store = dir.store();
+        store.save("microsoft-graph", &login("default.")).unwrap();
+        store
+            .save("microsoft-graph::work", &login("work."))
+            .unwrap();
+        let graph = dir.connector(&url, login("work."));
+        for _ in 0..2 {
+            assert_eq!(graph.access_token().await.unwrap(), "work.new");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(dir.token("microsoft-graph::work").unwrap(), "work.new");
+        assert_eq!(dir.token("microsoft-graph").unwrap(), "spent");
+    }
+
+    #[tokio::test]
+    async fn a_login_the_store_does_not_hold_stays_out_of_it() {
+        let (url, count) = serve_tokens().await;
+        let dir = Dir::new();
+        let graph = dir.connector(&url, login("host."));
+        for _ in 0..2 {
+            assert_eq!(graph.access_token().await.unwrap(), "host.new");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(dir.store().list_providers().is_empty());
     }
 }

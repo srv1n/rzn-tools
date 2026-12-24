@@ -234,45 +234,54 @@ fn now_epoch() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn apply_expiry(mut map: HashMap<String, String>, tokens: &OAuthTokens) -> HashMap<String, String> {
+pub(crate) const MS_AUTHORITY: &str = "https://login.microsoftonline.com";
+
+/// Puts new tokens in `auth`, with the time to refresh them.
+pub(crate) fn apply_tokens(auth: &mut HashMap<String, String>, tokens: &OAuthTokens) {
+    auth.insert("access_token".to_string(), tokens.access_token.clone());
+    if let Some(refresh_token) = tokens.refresh_token.clone() {
+        auth.insert("refresh_token".to_string(), refresh_token);
+    }
     if let Some(ex) = tokens.expires_in {
         let expires_at = now_epoch() + ex - 60;
-        map.insert("expires_in".to_string(), ex.to_string());
-        map.insert("expires_at".to_string(), expires_at.to_string());
+        auth.insert("expires_in".to_string(), ex.to_string());
+        auth.insert("expires_at".to_string(), expires_at.to_string());
     }
-    map
 }
 
-pub fn ensure_ms_access(auth: &mut HashMap<String, String>) -> Result<String, ConnectorError> {
+/// The access token in `auth`, refreshed first when it has expired.
+pub async fn ensure_ms_access(
+    auth: &mut HashMap<String, String>,
+) -> Result<String, ConnectorError> {
+    ensure_ms_access_at(MS_AUTHORITY, auth).await
+}
+
+pub(crate) async fn ensure_ms_access_at(
+    authority: &str,
+    auth: &mut HashMap<String, String>,
+) -> Result<String, ConnectorError> {
     if let (Some(at), Some(exp_at)) = (auth.get("access_token"), auth.get("expires_at")) {
         if exp_at.parse::<i64>().unwrap_or(0) > now_epoch() {
             return Ok(at.clone());
         }
     }
-    let rt = auth
+    let refresh_token = auth
         .get("refresh_token")
-        .cloned()
         .ok_or_else(|| ConnectorError::Authentication("Missing refresh_token".to_string()))?;
-    let client_id = auth.get("client_id").cloned().ok_or_else(|| {
+    let client_id = auth.get("client_id").ok_or_else(|| {
         ConnectorError::Authentication("Missing client_id for refresh".to_string())
     })?;
-    let tenant_id = auth
-        .get("tenant_id")
-        .cloned()
-        .unwrap_or_else(|| "common".to_string());
-    let client_secret = auth.get("client_secret").cloned();
-    let fut = async move {
-        ms_refresh_token(&tenant_id, &client_id, client_secret.as_deref(), &rt).await
-    };
-    let rt_handle = tokio::runtime::Handle::try_current()
-        .map_err(|e| ConnectorError::Other(format!("no runtime: {}", e)))?;
-    let tokens = rt_handle.block_on(fut)?;
-    auth.insert("access_token".to_string(), tokens.access_token.clone());
-    if let Some(r) = tokens.refresh_token.clone() {
-        auth.insert("refresh_token".to_string(), r);
-    }
-    let mut copied = auth.clone();
-    *auth = apply_expiry(std::mem::take(&mut copied), &tokens);
+    let tenant_id = auth.get("tenant_id").map_or("common", String::as_str);
+    let client_secret = auth.get("client_secret").map(String::as_str);
+    let tokens = ms_refresh_token_at(
+        authority,
+        tenant_id,
+        client_id,
+        client_secret,
+        refresh_token,
+    )
+    .await?;
+    apply_tokens(auth, &tokens);
     Ok(tokens.access_token)
 }
 
@@ -282,8 +291,25 @@ pub async fn ms_refresh_token(
     client_secret: Option<&str>,
     refresh_token: &str,
 ) -> Result<OAuthTokens, ConnectorError> {
+    ms_refresh_token_at(
+        MS_AUTHORITY,
+        tenant_id,
+        client_id,
+        client_secret,
+        refresh_token,
+    )
+    .await
+}
+
+async fn ms_refresh_token_at(
+    authority: &str,
+    tenant_id: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<OAuthTokens, ConnectorError> {
     let url = format!(
-        "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+        "{authority}/{}/oauth2/v2.0/token",
         if tenant_id.is_empty() {
             "common"
         } else {

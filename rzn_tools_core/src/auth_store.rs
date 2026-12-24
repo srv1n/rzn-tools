@@ -103,13 +103,13 @@ impl FileAuthStore {
     }
 
     /// The store in another file, for tests.
-    #[cfg(all(test, feature = "x-api"))]
+    #[cfg(all(test, any(feature = "x-api", feature = "microsoft-graph")))]
     pub(crate) fn at(path: PathBuf) -> Self {
         Self { path }
     }
 
     /// The key of the provider's stored profile that `matches`.
-    #[cfg(feature = "x-api")]
+    #[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
     pub(crate) fn find_key(
         &self,
         provider: &str,
@@ -123,7 +123,7 @@ impl FileAuthStore {
     }
 
     /// Sets some fields of one stored key and keeps its others.
-    #[cfg(feature = "x-api")]
+    #[cfg(any(feature = "x-api", feature = "microsoft-graph"))]
     pub(crate) fn merge(&self, key: &str, fields: &AuthDetails) -> Result<(), StoreError> {
         self.update(|map| {
             let details = map.entry(key.to_string()).or_default();

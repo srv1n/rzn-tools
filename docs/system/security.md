@@ -21,6 +21,8 @@ Treat each connector as a direct path to its source. A tool can read private dat
 
 X (`x`) replaces an expired OAuth 2.0 token by itself only when its refresh token came from `auth.json`: it saves the new pair there before using it. A host that supplies its own X tokens calls `refresh_oauth2` and saves the pair it returns.
 
+Microsoft Graph (`microsoft-graph`) uses the login it was given, by a profile or a host, before the stored default one. A refreshed token is saved only under the stored login it came from.
+
 The file is plain JSON. It is not encrypted.
 
 Some connectors also read environment variables. The accepted names are connector-specific. Check the connector source or config schema.
