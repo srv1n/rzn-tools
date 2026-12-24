@@ -9,7 +9,7 @@ status: final
 created: 2026-12-24
 date: 2026-12-24
 question: "Which YouTube player call still gives captions from the home address, and what makes the bot check refuse one?"
-verdict: "The Android player's captions now come back empty. The visionOS player gives captions when the call carries the watch page's visitor id, and is refused as a bot without it. Not tried while the watch page itself is refused."
+verdict: "The Android player's captions now come back empty. The visionOS player gives captions when the call carries the watch page's visitor id, and is refused as a bot without it. In the one read made while the watch page was refused, it was refused too."
 read_when: "Changing how the YouTube connector gets captions, or YouTube refuses reads again."
 skip_when: "You need the connector's tools and arguments; read connectors."
 ---
@@ -41,3 +41,8 @@ Tried from Sarav's Mac on the home address, 06:54 to 06:57 IST, on the gate play
 - **Through the connector, after the change** (TSK-T-0004), same address, 07:58 IST, one `youtube get`
   each, no yt-dlp installed: 998 and 2,401 caption segments, with publish dates. YouTube served the
   watch page both times, so the refused-page case is still shown only against a test server.
+- **Later the same day:** at 15:05 IST the backend's server, on `55d622e9` and through the home address, was
+  refused both videos by the watch page and then by the visionOS player (backend SRC-T-0139). At
+  19:29 a direct read from the Mac was served both, with the same segment counts and dates. The reads are hours apart, so
+  whether the hour or the server's way of calling caused the refusal is open. A server read and a
+  direct read within minutes of each other would tell. Parked in TSK-T-0004.
