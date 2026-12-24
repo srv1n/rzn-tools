@@ -135,7 +135,7 @@ caldav = ["dep:quick-xml"]
 macos-automation = ["dep:osakit"]
 macos-spotlight = []  # Uses mdfind CLI, no extra dependencies needed
 slack = []
-whatsapp = []
+whatsapp = ["tokio/fs"]
 telegram = ["dep:grammers-client", "dep:grammers-mtsender", "dep:grammers-session"]
 
 github = ["dep:octocrab"]

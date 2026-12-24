@@ -239,13 +239,15 @@ impl WhatsAppConnector {
             ));
         };
 
-        {
-            // If another task already started the sidecar, just wait for it.
-            let sidecar = self.sidecar.lock().await;
-            if sidecar.child.is_some() {
+        // Held until the new process is stored, so that only one caller starts one.
+        let mut sidecar = self.sidecar.lock().await;
+        if let Some(child) = &mut sidecar.child {
+            if matches!(child.try_wait(), Ok(None)) {
                 drop(sidecar);
                 return self.wait_for_health().await;
             }
+            // It exited by itself.
+            sidecar.child = None;
         }
 
         let (address, port) = self.resolve_wuzapi_bind();
@@ -274,7 +276,6 @@ impl WhatsAppConnector {
             ConnectorError::Other(format!("Failed to start WuzAPI at {wuzapi_path}: {e}"))
         })?;
 
-        let mut sidecar = self.sidecar.lock().await;
         sidecar.child = Some(child);
         drop(sidecar);
 
@@ -991,6 +992,85 @@ impl Connector for WhatsAppConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten callers at once start one process; one that exits is replaced; a stop leaves none.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_wuzapi_runs_at_a_time_and_a_dead_one_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("rzn-wuzapi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pids, up, program) = (dir.join("pids"), dir.join("up"), dir.join("wuzapi"));
+        let script = format!(
+            "#!/bin/sh\necho $$ >> '{}'\ntouch '{}'\nexec sleep 60\n",
+            pids.display(),
+            up.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Healthy while the file `up` is there.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let health = up.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let status = if health.exists() {
+                    "200 OK"
+                } else {
+                    "503 Down"
+                };
+                let answer =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let auth = [
+            ("base_url", url),
+            ("wuzapi_path", program.display().to_string()),
+            ("data_dir", dir.display().to_string()),
+        ];
+        let auth = auth.map(|(k, v)| (k.to_string(), v));
+        let whatsapp = WhatsAppConnector::new(auth.into_iter().collect())
+            .await
+            .unwrap();
+        let whatsapp = std::sync::Arc::new(whatsapp);
+        let started = || -> Vec<String> {
+            let text = std::fs::read_to_string(&pids).unwrap();
+            text.lines().map(str::to_string).collect()
+        };
+
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let whatsapp = whatsapp.clone();
+            calls.spawn(async move { whatsapp.ensure_running().await });
+        }
+        while let Some(call) = calls.join_next().await {
+            call.unwrap().unwrap();
+        }
+        assert_eq!(started().len(), 1);
+
+        // Ended from outside; the connector has not looked at it yet.
+        let kill = |signal: &str, pid: &str| {
+            let mut kill = std::process::Command::new("kill");
+            kill.args([signal, pid]).stderr(std::process::Stdio::null());
+            kill.status().unwrap().success()
+        };
+        assert!(kill("-9", &started()[0]));
+        std::fs::remove_file(&up).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        whatsapp.ensure_running().await.unwrap();
+        assert_eq!(started().len(), 2);
+
+        assert_eq!(whatsapp.stop_sidecar().await.unwrap()["stopped"], true);
+        for pid in started() {
+            assert!(!kill("-0", &pid), "{pid} still runs");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn mime_guessing_has_stable_defaults() {
