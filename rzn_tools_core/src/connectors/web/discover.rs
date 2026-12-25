@@ -63,7 +63,8 @@ pub(super) fn llms_urls(text: &str, base: &url::Url) -> Vec<String> {
         // Feeds and sitemaps an llms.txt links are listings, not pages.
         .filter(|url| {
             let path = url.path().to_ascii_lowercase();
-            ![".xml", ".rss", ".atom", ".json"].iter().any(|ext| path.ends_with(ext))
+            let listings = [".xml", ".rss", ".atom", ".json"];
+            !listings.iter().any(|ext| path.ends_with(ext))
         })
         .filter(|url| url.host_str().map(|h| h.trim_start_matches("www.")) == host)
         .map(|url| url.to_string())
