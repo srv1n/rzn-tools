@@ -64,6 +64,10 @@ pub enum ResponseFormat {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GetVideoDetailsInput {
+    /// Scheduled channel detail: use only the configured exit, and supply a
+    /// marked description when the playable video has no caption tracks.
+    #[serde(default)]
+    pub channel_video: bool,
     /// YouTube video ID/URL, playlist ID/URL, or channel handle/URL.
     #[serde(default)]
     pub video_id: Option<String>,
@@ -778,6 +782,22 @@ pub struct YouTubeConnector {
     egress: Egress,
 }
 
+// The broker retries a per-key "blocked:" answer with the fallback profile
+// installed as proxy_url. Never make a direct request to trigger that retry.
+fn channel_proxy_block(
+    egress: &Egress,
+    channel_video: bool,
+    video_id: &str,
+) -> Option<crate::item::ItemsBatch> {
+    (channel_video && egress.proxy_url().is_none()).then(|| {
+        item_v2::unplayable_answer(
+            video_id,
+            "ip_blocked",
+            "blocked: channel_video requires a proxy connection",
+        )
+    })
+}
+
 impl YouTubeConnector {
     pub async fn new(auth: Option<AuthDetails>) -> Result<Self, ConnectorError> {
         let mut connector = YouTubeConnector {
@@ -1165,6 +1185,14 @@ impl Connector for YouTubeConnector {
                         .map_err(|e| ConnectorError::InvalidParams(e.to_string()))?;
 
                 let target = resolve_get_target(&input)?;
+                if input.channel_video
+                    && (!matches!(&target, YouTubeGetTarget::Video(_))
+                        || input.output_format != OutputFormat::ItemV2)
+                {
+                    return Err(ConnectorError::InvalidParams(
+                        "channel_video requires a video and output_format=item_v2".into(),
+                    ));
+                }
                 let video_id = match target {
                     YouTubeGetTarget::Video(video_id) => video_id,
                     YouTubeGetTarget::Playlist(playlist) => {
@@ -1203,12 +1231,17 @@ impl Connector for YouTubeConnector {
                     }
                 };
                 let want_item = input.output_format == OutputFormat::ItemV2;
+                if let Some(block) =
+                    channel_proxy_block(&self.egress, input.channel_video, &video_id)
+                {
+                    return structured_result(&block);
+                }
                 let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
                 let watch_html = fetch_youtube_watch_html(&client, &video_id).await?;
                 let mut player = extract_player_response(&watch_html);
                 let page_refused = watch_refusal(&watch_html, player.as_ref().ok())
                     .is_some_and(|(code, _)| code == BOT_CHECK);
-                if page_refused {
+                if page_refused && !input.channel_video {
                     match player_behind_bot_check(
                         &client,
                         YOUTUBE_ORIGIN,
@@ -1242,14 +1275,28 @@ impl Connector for YouTubeConnector {
                 let chapters = video_info.chapters.clone();
 
                 let mut transcript_unavailable_reason: Option<&'static str> = None;
-                let transcript = fetch_transcript_with_fallback(
-                    &client,
-                    &self.egress,
-                    &player,
-                    &video_id,
-                    (!page_refused).then_some(watch_html.as_str()),
-                )
-                .await;
+                let transcript = if input.channel_video {
+                    // Never dispatch another player after a challenge, or send
+                    // an unattended channel job to an external downloader.
+                    fetch_player_captions(
+                        &client,
+                        YOUTUBE_ORIGIN,
+                        &player,
+                        &video_id,
+                        player.get("captions").map(|_| watch_html.as_str()),
+                        true,
+                    )
+                    .await
+                } else {
+                    fetch_transcript_with_fallback(
+                        &client,
+                        &self.egress,
+                        &player,
+                        &video_id,
+                        (!page_refused).then_some(watch_html.as_str()),
+                    )
+                    .await
+                };
                 if want_item {
                     let fetched = match &transcript {
                         Ok(fetched) => Ok((
@@ -1267,6 +1314,9 @@ impl Connector for YouTubeConnector {
                             Err(*code)
                         }
                     };
+                    if input.channel_video && matches!(fetched, Err("transcripts_disabled")) {
+                        return structured_result(&item_v2::description_item(&video_id, &video_info));
+                    }
                     // A video without captions yet is owed, not gone: a typed failure per key.
                     return match item_v2::video_answer(&video_id, &video_info, fetched) {
                         Ok(item) => structured_result(&item),
@@ -3600,11 +3650,14 @@ async fn fetch_transcript_with_fallback(
     video_id: &str,
     watch_html: Option<&str>,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
-    let failure =
-        match fetch_player_captions(client, YOUTUBE_ORIGIN, player, video_id, watch_html).await {
-            Ok(transcript) => return Ok(transcript),
-            Err(failure) => failure,
-        };
+    let failure = match fetch_player_captions(
+        client, YOUTUBE_ORIGIN, player, video_id, watch_html, false,
+    )
+    .await
+    {
+        Ok(transcript) => return Ok(transcript),
+        Err(failure) => failure,
+    };
     match fetch_transcript_via_yt_dlp(client, egress, video_id).await {
         Ok(transcript) => Ok(transcript),
         Err(fallback) => {
@@ -3621,9 +3674,11 @@ async fn fetch_player_captions(
     player: &Value,
     video_id: &str,
     watch_html: Option<&str>,
+    channel_video: bool,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
-    let primary = match fetch_transcript_from_player(client, player).await {
+    let primary = match fetch_transcript_from_player(client, player, channel_video).await {
         Ok(transcript) => return Ok(transcript),
+        Err(primary) if channel_video && primary.0 == BOT_CHECK => return Err(primary),
         Err(primary) => primary,
     };
     let Some(watch_html) = watch_html else {
@@ -3632,24 +3687,24 @@ async fn fetch_player_captions(
     let second = match fetch_visionos_player(client, origin, watch_html, video_id).await {
         Ok(visionos) => match playability_problem(&visionos) {
             Some((BOT_CHECK, reason)) => Err((BOT_CHECK, reason)),
-            _ => fetch_transcript_from_player(client, &visionos).await,
+            _ => fetch_transcript_from_player(client, &visionos, channel_video).await,
         },
         Err(error) => Err(error),
     };
     second.map_err(|second| {
         tracing::warn!(error = %second.1, video_id, "visionOS player captions failed");
-        caption_failure(primary, second)
+        caption_failure(primary, second, channel_video)
     })
 }
 
 /// The reason to give when no player's captions could be read: the watch page's, unless it only
-/// failed to load them and the second player was refused by the bot check. A watch page that
-/// lists no captions has answered.
+/// failed to load them and the second player was refused by the bot check.
 fn caption_failure(
     primary: (&'static str, String),
     second: (&'static str, String),
+    channel_video: bool,
 ) -> (&'static str, String) {
-    if second.0 == BOT_CHECK && primary.0 != "transcripts_disabled" {
+    if second.0 == BOT_CHECK && (channel_video || primary.0 != "transcripts_disabled") {
         second
     } else {
         primary
@@ -3731,6 +3786,7 @@ async fn fetch_visionos_player(
 async fn fetch_transcript_from_player(
     client: &HttpClient,
     player: &Value,
+    channel_video: bool,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
     let tracks = extract_caption_tracks(player).map_err(|error| {
         (
@@ -3750,7 +3806,7 @@ async fn fetch_transcript_from_player(
             "Caption track missing baseUrl".to_string(),
         )
     })?);
-    fetch_transcript_from_timedtext_url(client, &timedtext_url)
+    fetch_transcript_from_timedtext_url(client, &timedtext_url, channel_video)
         .await
         .map(|mut transcript| {
             transcript.language_code = selected
@@ -3790,7 +3846,7 @@ async fn fetch_transcript_via_yt_dlp(
             ConnectorError::Other("yt-dlp output did not include usable caption URLs".to_string())
         })?;
 
-    fetch_transcript_from_timedtext_url(client, &timedtext_url)
+    fetch_transcript_from_timedtext_url(client, &timedtext_url, false)
         .await
         .map(|mut transcript| {
             transcript.language_code = language_code
@@ -3946,6 +4002,7 @@ fn select_track_url(tracks: &Value) -> Option<String> {
 async fn fetch_transcript_from_timedtext_url(
     client: &HttpClient,
     timedtext_url: &str,
+    channel_video: bool,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
     let failed = |error: String| ("upstream_request_failed", error);
     let empty = || {
@@ -3963,6 +4020,9 @@ async fn fetch_transcript_from_timedtext_url(
         .map_err(|e| failed(e.to_string()))?;
     if body.trim().is_empty() {
         return Err(empty());
+    }
+    if channel_video && !body.trim_start().starts_with('{') && is_bot_check(&body) {
+        return Err((BOT_CHECK, "YouTube refused the caption request".into()));
     }
     let json3: Value = serde_json::from_str(&body).map_err(|e| failed(e.to_string()))?;
     parse_json3_transcript(&json3).ok_or_else(empty)
@@ -4343,7 +4403,7 @@ mod tests {
         let mut player = player_fixture();
         player.as_object_mut().unwrap().remove("captions");
         let client = youtube_http_client(&Egress::default(), None).unwrap();
-        let error = fetch_transcript_from_player(&client, &player)
+        let error = fetch_transcript_from_player(&client, &player, false)
             .await
             .expect_err("captions disabled");
         assert_eq!(error.0, "transcripts_disabled");
@@ -5412,14 +5472,15 @@ mod tests {
     fn captions_refused_by_the_bot_check_say_so() {
         let bot = || (BOT_CHECK, "Sign in to confirm you're not a bot".to_string());
         let failed = ("upstream_request_failed", "empty body".to_string());
-        assert_eq!(caption_failure(failed.clone(), bot()).0, "bot_check");
+        assert_eq!(caption_failure(failed.clone(), bot(), false).0, "bot_check");
         assert_eq!(
-            caption_failure(failed.clone(), ("transcripts_disabled", String::new())),
+            caption_failure(failed.clone(), ("transcripts_disabled", String::new()), false),
             failed
         );
-        // The watch page played and lists no captions: that is the answer.
+        // A challenge must never become a successful description-only answer.
         let none = ("transcripts_disabled", "no tracks".to_string());
-        assert_eq!(caption_failure(none.clone(), bot()), none);
+        assert_eq!(caption_failure(none.clone(), bot(), false), none);
+        assert_eq!(caption_failure(none, bot(), true), bot());
     }
 
     /// A YouTube whose visionOS player wants visitor id `visitor==`. `/text` answers captions and
@@ -5456,7 +5517,11 @@ mod tests {
                     } else {
                         refused_player().to_string()
                     }
-                } else if request.starts_with("GET /text") {
+                } else if request.starts_with("GET /challenge") {
+                    "Sign in to confirm you're not a bot".to_string()
+                } else if request.starts_with("GET /text")
+                    || request.starts_with("GET http://video.invalid/text")
+                {
                     r#"{"events":[{"tStartMs":0,"dDurationMs":5,"segs":[{"utf8":"hello"}]}]}"#
                         .to_string()
                 } else {
@@ -5487,11 +5552,47 @@ mod tests {
     const VISITED: &str = r#"<script>ytcfg.set({"VISITOR_DATA":"visitor\u003d\u003d"});</script>"#;
 
     #[tokio::test]
+    async fn only_channel_video_requests_the_brokers_fallback_before_fetching() {
+        let direct = Egress::default();
+        assert!(channel_proxy_block(&direct, false, "fixture123").is_none());
+        let blocked = channel_proxy_block(&direct, true, "fixture123").unwrap();
+        let answer = serde_json::to_value(blocked).unwrap();
+        assert!(answer["failed"]["youtube:video:fixture123"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("blocked:"));
+
+        let (proxy, _) = serve_youtube("/empty").await;
+        let mut auth = AuthDetails::new();
+        auth.insert("proxy_url".into(), proxy);
+        let retry = Egress::from_auth(&auth).unwrap();
+        assert!(channel_proxy_block(&retry, true, "fixture123").is_none());
+        let client = youtube_http_client(&retry, None).unwrap();
+        let page = player_with_captions("http://video.invalid/text");
+        let captions = fetch_transcript_from_player(&client, &page, true).await.unwrap();
+        assert_eq!(captions.text, "hello");
+    }
+
+    #[tokio::test]
+    async fn only_channel_video_stops_at_a_caption_challenge() {
+        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let (origin, calls) = serve_youtube("/text").await;
+        let page = player_with_captions(&format!("{origin}/challenge"));
+        let read = |channel| {
+            fetch_player_captions(&client, &origin, &page, "fixture123", Some(VISITED), channel)
+        };
+        assert_eq!(read(true).await.unwrap_err().0, BOT_CHECK);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(read(false).await.unwrap().text, "hello");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_page_served_with_empty_captions_is_read_through_the_visionos_player() {
         let client = youtube_http_client(&Egress::default(), None).unwrap();
         let (origin, _) = serve_youtube("/text").await;
         let page = player_with_captions(&format!("{origin}/empty"));
-        let read = |html| fetch_player_captions(&client, &origin, &page, "fixture123", html);
+        let read = |html| fetch_player_captions(&client, &origin, &page, "fixture123", html, false);
         assert_eq!(read(Some(VISITED)).await.unwrap().text, "hello");
 
         // Without a visitor id there is no second try, and the reason is the empty captions.
@@ -5502,7 +5603,7 @@ mod tests {
 
         // Both empty: owed under a reason of its own, never an item without text.
         let (origin, _) = serve_youtube("/empty").await;
-        let empty = fetch_player_captions(&client, &origin, &page, "fixture123", Some(VISITED))
+        let empty = fetch_player_captions(&client, &origin, &page, "fixture123", Some(VISITED), false)
             .await
             .unwrap_err();
         assert_eq!(empty.0, EMPTY_TRANSCRIPT);
@@ -5524,7 +5625,7 @@ mod tests {
             .unwrap();
         let details = parse_video_details(&player, "fixture123").unwrap();
         assert_eq!(details.publish_date.as_deref(), Some("2026-01-02"));
-        let captions = fetch_player_captions(&client, &origin, &player, "fixture123", None)
+        let captions = fetch_player_captions(&client, &origin, &player, "fixture123", None, false)
             .await
             .unwrap();
         assert_eq!(captions.text, "hello");

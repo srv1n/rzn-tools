@@ -91,6 +91,17 @@ pub(super) fn video_answer(
     Err(batch)
 }
 
+/// A playable channel video without captions. Never invent a time range.
+pub(super) fn description_item(video_id: &str, info: &YouTubeVideoDetails) -> Item {
+    let mut item = video_item(video_id, info, Err("transcripts_disabled"))
+        .with_fields(json!({"captions": "description_only"}));
+    item.truncated = None;
+    let text = format!("{}\n\n{}", info.title, info.description);
+    item.blocks
+        .push(Block::new("about", "description", text.trim()));
+    item
+}
+
 /// The full item for one video. `transcript` is the fetched caption track, or the reason it could
 /// not be fetched; without one the item says it is truncated, so an index does not take it.
 pub(super) fn video_item(
@@ -421,6 +432,17 @@ mod tests {
         assert!(exact.fields.is_empty());
         let unknown = with_listed_date(base(), None, observed);
         assert!(unknown.published_at.is_none() && unknown.fields.is_empty());
+    }
+
+    #[test]
+    fn channel_description_is_text_without_a_fake_timestamp() {
+        let item = description_item("abcdefghijk", &details());
+        item.check().unwrap();
+        assert_eq!(item.key, "youtube:video:abcdefghijk");
+        assert_eq!(item.fields["captions"], "description_only");
+        assert_eq!(item.blocks[0].text, "Sleep\n\nAbout sleep");
+        assert!(item.blocks[0].at.is_none());
+        assert!(item.truncated.is_none());
     }
 
     // TAC-T-0002 A4.
