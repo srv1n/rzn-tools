@@ -16,6 +16,30 @@ const PAGE_A: &str = r#"<html><head><title>A</title>
   <link rel="canonical" href="http://site.test/a"></head>
   <body><nav>Home Pricing</nav><main><h1>Page A</h1><p>Alpha words.</p></main></body></html>"#;
 
+/// A page with enough main text, and one link in it.
+const NORMAL: &str = r#"<html><head><title>N</title><script src="/a.js"></script></head><body>
+  <nav><a href="/">Home</a></nav><main><h1>The press</h1>
+  <p>The new press runs all night and prints many sheets an hour. It was built in the old hall by
+  the river, where the first one stood for forty years. Two people look after it, one by day and
+  one by night, and both of them learned the trade on the machine that it replaced last spring.</p>
+  <p>See <a href="/more">how the new press was carried into the hall in one piece</a>.</p>
+  </main></body></html>"#;
+
+/// The hash of [`NORMAL`], taken with the code of 20b07ec, before links counted.
+const NORMAL_HASH: &str = "10e6fbd8aa77dc5f4ff72cf08d88139bdab2ef4a59caa5dc08752649e0dc73eb";
+
+/// A page whose text is all inside links.
+fn cards(hour: &str) -> String {
+    let card = |n: usize| {
+        format!(
+            "<a href=\"/c/{n}\"><h2>Press {n}</h2><p>The new press runs all night and prints \
+             {hour} thousand sheets an hour.</p></a>"
+        )
+    };
+    let cards: String = (0..6).map(card).collect();
+    format!("<html><head><script src=\"/a.js\"></script></head><body><main>{cards}</main></body></html>")
+}
+
 fn answer(path: &str, if_none_match: Option<&str>) -> (u16, &'static str, String) {
     match path {
         "/robots.txt" => (
@@ -38,6 +62,9 @@ fn answer(path: &str, if_none_match: Option<&str>) -> (u16, &'static str, String
             "\r\nContent-Type: text/html\r\nETag: \"a1\"",
             PAGE_A.into(),
         ),
+        "/normal" => (200, "\r\nContent-Type: text/html", NORMAL.into()),
+        "/cards" => (200, "\r\nContent-Type: text/html", cards("nine")),
+        "/cards-edited" => (200, "\r\nContent-Type: text/html", cards("ten")),
         "/b" => (403, "", "denied".into()),
         "/members" => (
             302,
@@ -260,4 +287,32 @@ async fn one_host_is_asked_at_least_a_gap_apart() {
     let started = std::time::Instant::now();
     tokio::join!(read("/a"), read("/missing"), read("/old"));
     assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+async fn hash_of(web: &WebConnector, path: &str) -> String {
+    let url = format!("http://site.test{path}");
+    let args = json!({"item_ref": url, "output_format": "item_v2"});
+    let item = item_from_value(call(web, "scrape_url", args).await.unwrap()).unwrap();
+    let document = item.document.unwrap();
+    assert_eq!(document.shell, None, "{path}");
+    assert_eq!(item.marker, document.sha256);
+    document.sha256.unwrap()
+}
+
+/// The hash decides whether a stored page is read and embedded again, so a page that was always
+/// read keeps the one it had before links counted.
+#[tokio::test]
+async fn a_normal_page_keeps_its_hash() {
+    let port = serve(Default::default()).await;
+    let web = connector(port).await;
+    assert_eq!(hash_of(&web, "/normal").await, NORMAL_HASH);
+}
+
+#[tokio::test]
+async fn an_edit_inside_a_link_changes_the_hash_of_a_page_read_by_its_links() {
+    let port = serve(Default::default()).await;
+    let web = connector(port).await;
+    let first = hash_of(&web, "/cards").await;
+    assert_eq!(hash_of(&web, "/cards").await, first);
+    assert_ne!(hash_of(&web, "/cards-edited").await, first);
 }
