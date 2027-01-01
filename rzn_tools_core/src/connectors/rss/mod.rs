@@ -239,6 +239,48 @@ fn rss_item_ref(entry: &feed_rs::model::Entry) -> String {
     format!("rss:hash:{hex}")
 }
 
+fn audio_enclosure(url: &str, media_type: Option<&str>) -> bool {
+    if let Some(kind) = media_type.filter(|kind| !kind.trim().is_empty()) {
+        return kind
+            .split_once('/')
+            .is_some_and(|(top, sub)| top.trim().eq_ignore_ascii_case("audio") && !sub.is_empty());
+    }
+    url.split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac"
+            )
+        })
+}
+
+fn missing_transcript(entry: &feed_rs::model::Entry) -> bool {
+    // feed-rs folds RSS enclosures into Media RSS content. Only inline media:text
+    // supplies captions; a transcript URL or a long description does not.
+    let audio = entry.media.iter().any(|media| {
+        media.content.iter().any(|content| {
+            content.url.as_ref().is_some_and(|url| {
+                audio_enclosure(
+                    url.as_str(),
+                    content.content_type.as_ref().map(|t| t.as_ref()),
+                )
+            })
+        })
+    }) || entry.links.iter().any(|link| {
+        link.rel.as_deref() == Some("enclosure")
+            && audio_enclosure(&link.href, link.media_type.as_deref())
+    });
+    audio
+        && !entry
+            .media
+            .iter()
+            .flat_map(|m| &m.texts)
+            .any(|t| !t.text.content.trim().is_empty())
+}
+
 /// A whole item: the entry's content (or summary) inline as its document, so a listing needs no
 /// second read. `published_at` only from a real published date; the marker only from a real
 /// `updated` value. Neither is ever filled from the other or from the clock.
@@ -281,6 +323,10 @@ fn rss_item_from_entry(entry: &feed_rs::model::Entry, feed_url: &str) -> Item {
             "summary": summary,
             "authors": entry.authors.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
         }));
+    if missing_transcript(entry) {
+        item.fields
+            .insert("captions".into(), json!("description_only"));
+    }
     // The described shape is a document: the body rides inline as bytes for the file reader,
     // never as blocks beside it. An entry with no body is still whole: its title is its text.
     let (body, media_type) = if !content.trim().is_empty() {
@@ -316,6 +362,7 @@ fn description() -> Description {
     let mut fields = shared_item_fields();
     fields.extend([
         FieldDescription::item("summary", FieldType::String),
+        FieldDescription::item("captions", FieldType::String),
         FieldDescription::item("authors", FieldType::String).list(),
     ]);
     Description::new(
@@ -972,6 +1019,56 @@ mod tests {
     const WINDOW1: &str = include_str!("../../../tests/fixtures/rss/window1.xml");
     const WINDOW2: &str = include_str!("../../../tests/fixtures/rss/window2.xml");
     const ATOM: &str = include_str!("../../../tests/fixtures/rss/atom.xml");
+
+    #[test]
+    fn podcast_enclosure_requires_audio_without_inline_transcript() {
+        let audio = r#"<enclosure url="https://example.org/play" type="audio/mpeg"/>"#;
+        for (extra, missing) in [
+            (audio.to_owned(), true),
+            (
+                format!(r#"{audio}<podcast:transcript url="https://example.org/file.vtt"/>"#),
+                true,
+            ),
+            (
+                r#"<enclosure url="https://example.org/show.MP3?q=1"/>"#.into(),
+                true,
+            ),
+            (
+                r#"<enclosure url="https://example.org/show.mp3" type="image/jpeg"/>"#.into(),
+                false,
+            ),
+            (
+                r#"<enclosure url="https://example.org/show.mp4" type="video/mp4"/>"#.into(),
+                false,
+            ),
+            (String::new(), false),
+            (
+                format!("{audio}<media:text>Spoken words</media:text>"),
+                false,
+            ),
+        ] {
+            let xml = format!(
+                r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"
+                xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel>
+                <title>Show</title><link>https://example.org</link><description>Feed</description>
+                <item><guid>episode</guid><title>Title</title><description>Notes</description>
+                {extra}</item></channel></rss>"#
+            );
+            let feed = parse_feed(xml.as_bytes()).unwrap();
+            let item = rss_item_from_entry(&feed.entries[0], "https://example.org/feed");
+            item.check().unwrap();
+            assert!(item.truncated.is_none());
+            assert_eq!(
+                item.fields.get("captions").cloned(),
+                missing.then(|| json!("description_only")),
+                "{extra}"
+            );
+            assert_eq!(
+                item.document.unwrap().content_base64.as_deref(),
+                Some("Tm90ZXM=")
+            );
+        }
+    }
 
     /// A local feed host: path -> (status, extra header, body). Each request gets the answer
     /// for its path; a path with several answers hands them out in order, then repeats the last.
