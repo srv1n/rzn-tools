@@ -235,12 +235,51 @@ const JS_NOTICES: &[&str] = &[
     "you need to enable javascript",
 ];
 
+/// The fewest words a link must have to count as text of the page: a card whose whole text is the
+/// link does, a menu entry or a "Read more" does not.
+const LINK_WORDS: usize = 8;
+
+/// The words of the links that are text of the page (see [`LINK_WORDS`]), outside navigation,
+/// header, footer and sidebars. The main text leaves every link out.
+fn link_words(html: &Html) -> usize {
+    select(html, "body a")
+        .into_iter()
+        .filter(|link| {
+            !link
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|el| matches!(el.value().name(), "nav" | "header" | "footer" | "aside"))
+        })
+        .map(|link| {
+            let text: Vec<&str> = link
+                .descendants()
+                .filter(|node| {
+                    !node
+                        .parent()
+                        .and_then(ElementRef::wrap)
+                        .is_some_and(|el| matches!(el.value().name(), "script" | "style"))
+                })
+                .filter_map(|node| node.value().as_text().map(|text| &**text))
+                .collect();
+            words(&text.join(" "))
+        })
+        .filter(|count| *count >= LINK_WORDS)
+        .sum()
+}
+
 /// Why a fetched page is an empty shell, or `None` when its main text is the page.
+///
+/// `main_words` counts the main text, which has no link text; links that are text of the page
+/// are added here, so that the main text, and with it the page's change hash, stays as it is.
 ///
 /// A page is a shell when its main text is under [`SHELL_WORDS`] words and it shows a sign it is
 /// rendered by script: an empty app mount, an enable-JavaScript notice, or almost no text beside a
 /// script. A short static page (a contact page, a stub) is not a shell.
 pub(super) fn empty_shell(html: &Html, main_words: usize) -> Option<String> {
+    if main_words >= SHELL_WORDS {
+        return None;
+    }
+    let main_words = main_words + link_words(html);
     if main_words >= SHELL_WORDS {
         return None;
     }
@@ -438,6 +477,66 @@ mod tests {
         assert_eq!(empty_shell(&short, 21), None);
         let long_app = Html::parse_document(r#"<html><body><div id="root"></div></body></html>"#);
         assert_eq!(empty_shell(&long_app, 300), None);
+    }
+
+    /// The verdict as `fetch_page` reaches it: the main text leaves the links out.
+    fn shell(body: &str) -> Option<String> {
+        let html = Html::parse_document(&format!(
+            r#"<html><head><script src="/app.js"></script></head><body>{body}</body></html>"#
+        ));
+        empty_shell(&html, words(&super::super::page_text(&html)))
+    }
+
+    const SENTENCE: &str = "The new press runs all night and prints nine thousand sheets an hour.";
+
+    #[test]
+    fn a_page_of_short_links_is_a_shell() {
+        let menu: String = (0..60)
+            .map(|n| format!(r#"<li><a href="/p/{n}">Product line {n}</a></li>"#))
+            .collect();
+        assert!(shell(&format!("<main><ul>{menu}</ul></main>")).is_some());
+        // A headline that only leads to another site.
+        assert!(shell(
+            r#"<main><h1>We won a prize</h1><a href="https://example.org/a">Read more</a></main>"#
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn links_in_navigation_never_count_however_long() {
+        let links: String = (0..10)
+            .map(|n| format!(r#"<a href="/p/{n}">{SENTENCE}</a>"#))
+            .collect();
+        for part in ["nav", "header", "footer", "aside"] {
+            assert!(shell(&format!("<{part}><div>{links}</div></{part}>")).is_some());
+        }
+    }
+
+    #[test]
+    fn a_page_whose_sentences_are_inside_links_is_a_page() {
+        let cards: String = (0..6)
+            .map(|n| format!(r#"<a href="/story/{n}"><h2>Story {n}</h2><p>{SENTENCE}</p></a>"#))
+            .collect();
+        let html = format!("<main>{cards}</main>");
+        assert_eq!(shell(&html), None);
+        // The main text, which the change hash is made from, still has none of it.
+        let parsed = Html::parse_document(&html);
+        assert_eq!(words(&super::super::page_text(&parsed)), 0);
+    }
+
+    #[test]
+    fn a_script_inside_a_link_is_not_text() {
+        let code = "var a = one two three four five six seven eight nine ten;".repeat(9);
+        assert!(shell(&format!(
+            r#"<main><a href="/x"><script>{code}</script>Open</a></main>"#
+        ))
+        .is_some());
+    }
+
+    #[test]
+    fn a_normal_page_with_links_is_a_page() {
+        let text = format!("<p>{SENTENCE} See <a href=\"/more\">more</a>.</p>").repeat(6);
+        assert_eq!(shell(&format!("<main><h1>Press</h1>{text}</main>")), None);
     }
 
     #[test]
