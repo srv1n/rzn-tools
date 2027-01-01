@@ -235,12 +235,163 @@ const JS_NOTICES: &[&str] = &[
     "you need to enable javascript",
 ];
 
+/// The fewest words a link must have to count as text of the page: a card whose whole text is the
+/// link does, a menu entry or a "Read more" does not.
+const LINK_WORDS: usize = 8;
+
+/// Words in an element's id or class that mark page furniture rather than its content.
+const FURNITURE_MARKS: &[&str] = &[
+    "cookie",
+    "consent",
+    "gdpr",
+    "sidebar",
+    "side-bar",
+    "breadcrumb",
+    "skip-link",
+    "skip-to",
+    "footer",
+];
+
+/// Elements that run on within a line: their edges end no word.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins",
+    "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u",
+    "var", "wbr",
+];
+
+/// Whether an element holds an element named one of `names`.
+fn holds(element: ElementRef<'_>, names: &[&str]) -> bool {
+    element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|inner| names.contains(&inner.value().name()))
+}
+
+/// Whether the index's reader leaves an element out of a page's text. The same rule as
+/// `is_furniture` and `is_hidden_element` in the backend's `rzn-extract` (`processors/html.rs`):
+/// text it would not store must not make a page count as read.
+fn left_out(element: ElementRef<'_>) -> bool {
+    let value = element.value();
+    let in_content = || {
+        element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|parent| matches!(parent.value().name(), "article" | "main"))
+    };
+    match value.name() {
+        "head" | "script" | "style" | "noscript" | "template" | "nav" | "aside" | "dialog" => {
+            return true
+        }
+        "footer" => return !in_content(),
+        // A page header that holds the title and no navigation is the post's own header.
+        "header" => {
+            return !in_content() && (holds(element, &["nav"]) || !holds(element, &["h1", "h2"]))
+        }
+        _ => {}
+    }
+    if value.attr("aria-hidden") == Some("true") {
+        return true;
+    }
+    match value.attr("role") {
+        Some("navigation" | "complementary" | "search" | "dialog" | "alertdialog") => return true,
+        Some("banner" | "contentinfo") => return !in_content(),
+        _ => {}
+    }
+    // A mark on a wrapper of the content (`body.has-sidebar`) says nothing about the wrapper.
+    if matches!(value.name(), "html" | "body" | "main" | "article") {
+        return false;
+    }
+    let marked = value.id().into_iter().chain(value.classes()).any(|mark| {
+        let mark = mark.to_ascii_lowercase();
+        FURNITURE_MARKS.iter().any(|word| mark.contains(word))
+    });
+    marked && !holds(element, &["main", "article", "h1"])
+}
+
+/// An element's text with whitespace collapsed. Inline elements join their pieces as a browser
+/// shows them (`<span>H</span><span>e</span>` is one word); any other element ends a word.
+fn joined_text(element: ElementRef<'_>) -> String {
+    let mut text = String::new();
+    // `None` is the edge of an element that ends a word.
+    let mut open = vec![Some(*element)];
+    while let Some(next) = open.pop() {
+        let Some(node) = next else {
+            text.push(' ');
+            continue;
+        };
+        if let Some(piece) = node.value().as_text() {
+            text.push_str(piece);
+        } else if let Some(inner) = ElementRef::wrap(node) {
+            if left_out(inner) {
+                continue;
+            }
+            let ends_word = !INLINE.contains(&inner.value().name());
+            open.extend(ends_word.then_some(None));
+            open.extend(node.children().rev().map(Some));
+            open.extend(ends_word.then_some(None));
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The text of each link in the page's content, in page order.
+fn content_links(html: &Html) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut open: Vec<_> = select(html, "body").into_iter().map(|body| *body).collect();
+    while let Some(node) = open.pop() {
+        let Some(element) = ElementRef::wrap(node) else {
+            continue;
+        };
+        if left_out(element) {
+            continue;
+        }
+        if element.value().name() == "a" {
+            links.push(joined_text(element));
+        } else {
+            open.extend(node.children().rev());
+        }
+    }
+    links
+}
+
+/// What a fetched page's bytes are.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Its main text is the page.
+    Page,
+    /// The main text alone looks like a shell, but the page's sentences are inside links. Holds
+    /// the links' text, which the main text leaves out: the change hash needs it.
+    LinkPage(String),
+    /// An empty shell, and why.
+    Shell(String),
+}
+
+/// Whether a fetched page is its main text, its links or an empty shell. Links count only towards
+/// [`SHELL_WORDS`]: one consent or sign-in link does not make a page of a script-only one.
+pub(super) fn verdict(html: &Html, main_words: usize) -> Verdict {
+    let Some(shell) = empty_shell(html, main_words) else {
+        return Verdict::Page;
+    };
+    let links = content_links(html);
+    let sentences: usize = links
+        .iter()
+        .map(|link| words(link))
+        .filter(|count| *count >= LINK_WORDS)
+        .sum();
+    if main_words + sentences >= SHELL_WORDS {
+        Verdict::LinkPage(links.join("\n"))
+    } else {
+        Verdict::Shell(shell)
+    }
+}
+
 /// Why a fetched page is an empty shell, or `None` when its main text is the page.
 ///
 /// A page is a shell when its main text is under [`SHELL_WORDS`] words and it shows a sign it is
 /// rendered by script: an empty app mount, an enable-JavaScript notice, or almost no text beside a
 /// script. A short static page (a contact page, a stub) is not a shell.
-pub(super) fn empty_shell(html: &Html, main_words: usize) -> Option<String> {
+fn empty_shell(html: &Html, main_words: usize) -> Option<String> {
     if main_words >= SHELL_WORDS {
         return None;
     }
@@ -438,6 +589,128 @@ mod tests {
         assert_eq!(empty_shell(&short, 21), None);
         let long_app = Html::parse_document(r#"<html><body><div id="root"></div></body></html>"#);
         assert_eq!(empty_shell(&long_app, 300), None);
+    }
+
+    /// The verdict as `fetch_page` reaches it: the main text leaves the links out.
+    fn judge(body: &str) -> Verdict {
+        let html = Html::parse_document(&format!(
+            r#"<html><head><script src="/app.js"></script></head><body>{body}</body></html>"#
+        ));
+        verdict(&html, words(&super::super::page_text(&html)))
+    }
+
+    fn is_shell(body: &str) -> bool {
+        matches!(judge(body), Verdict::Shell(_))
+    }
+
+    /// `count` different words.
+    fn prose(count: usize) -> String {
+        let words: Vec<_> = (0..count).map(|n| format!("word{n}")).collect();
+        words.join(" ")
+    }
+
+    fn link(count: usize) -> String {
+        format!(r#"<a href="/x">{}</a>"#, prose(count))
+    }
+
+    #[test]
+    fn a_page_of_short_links_is_a_shell() {
+        assert!(is_shell(&format!("<main>{}</main>", link(3).repeat(60))));
+        // A headline that only leads to another site.
+        assert!(is_shell(
+            r#"<main><h1>We won a prize</h1><a href="https://example.org/a">Read more</a></main>"#
+        ));
+    }
+
+    #[test]
+    fn one_consent_or_sign_in_link_on_a_script_only_page_is_a_shell() {
+        assert!(is_shell(&link(10)));
+        assert!(is_shell(&format!(r#"<div id="root"></div>{}"#, link(10))));
+    }
+
+    #[test]
+    fn a_link_counts_from_8_words_and_a_page_from_50() {
+        assert!(is_shell(&link(7).repeat(20)));
+        assert!(!is_shell(&link(8).repeat(7)));
+        assert!(is_shell(&format!("{}{}", link(40), link(9))));
+        assert!(!is_shell(&format!("{}{}", link(40), link(10))));
+        // The main text counts with them.
+        assert!(is_shell(&format!("<p>{}</p>{}", prose(5), link(44))));
+        assert!(!is_shell(&format!("<p>{}</p>{}", prose(5), link(45))));
+    }
+
+    #[test]
+    fn links_the_index_leaves_out_never_count() {
+        let links = link(20).repeat(5);
+        for wrapper in [
+            "nav",
+            "header",
+            "footer",
+            "aside",
+            "dialog",
+            "noscript",
+            "template",
+            r#"div role="navigation""#,
+            r#"div role="dialog""#,
+            r#"div aria-hidden="true""#,
+            r#"div class="CookieBar""#,
+            r#"div id="consent-box""#,
+            r#"div class="left-sidebar""#,
+            r#"div class="site-footer""#,
+            r#"ol class="breadcrumbs""#,
+        ] {
+            let name = wrapper.split(' ').next().unwrap();
+            let body = format!("<{wrapper}><div>{links}</div></{name}>");
+            let html = Html::parse_document(&format!("<body>{body}</body>"));
+            assert_eq!(content_links(&html), [""; 0], "{wrapper}");
+        }
+        for inner in ["script", "style", "noscript", "template"] {
+            let body = format!(r#"<a href="/x"><{inner}>{}</{inner}>Open</a>"#, prose(80));
+            let html = Html::parse_document(&format!("<body>{body}</body>"));
+            assert_eq!(content_links(&html), ["Open"], "{inner}");
+        }
+        assert!(is_shell(&format!("<nav><div>{links}</div></nav>")));
+        // A mark on a wrapper that holds the content is not furniture.
+        assert!(!is_shell(&format!(
+            r#"<div class="has-sidebar"><main>{links}</main></div>"#
+        )));
+    }
+
+    #[test]
+    fn pieces_of_one_word_are_one_word() {
+        let html = Html::parse_document(
+            r#"<body><a href="/x"><h2><span>H</span><span>e</span>llo</h2><p>big
+            <b>wor</b>ld<br>again</p></a></body>"#,
+        );
+        assert_eq!(content_links(&html), ["Hello big world again"]);
+        let spelled: String = prose(4)
+            .chars()
+            .map(|c| format!("<span>{c}</span>"))
+            .collect();
+        assert!(is_shell(
+            &format!(r#"<a href="/x">{spelled}</a>"#).repeat(20)
+        ));
+    }
+
+    /// The shapes of two real pages that were taken for empty: a few long cards and several short
+    /// links under a four-word heading; and a long list of linked summaries under a two-word one.
+    #[test]
+    fn pages_whose_sentences_are_inside_links_are_pages() {
+        let cards: String = [125, 104, 29, 20, 3, 3].map(link).concat();
+        let few = format!("<main><h1>{}</h1>{cards}</main>", prose(4));
+        let many = format!("<main><h1>{}</h1>{}</main>", prose(2), link(15).repeat(41));
+        for body in [few, many] {
+            let Verdict::LinkPage(text) = judge(&body) else {
+                panic!("not read by its links")
+            };
+            assert!(words(&text) > 250);
+        }
+    }
+
+    #[test]
+    fn a_normal_page_with_links_is_judged_by_its_main_text() {
+        let text = format!("<p>{} {}</p>", prose(60), link(20));
+        assert_eq!(judge(&format!("<main>{text}</main>")), Verdict::Page);
     }
 
     #[test]

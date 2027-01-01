@@ -83,6 +83,9 @@ pub(super) struct FetchedPage {
     pub fields: PageFields,
     /// The page's main text; its hash decides whether the page is read again.
     pub main_text: String,
+    /// The links' text of a page that only its links make a page; part of its hash, since the
+    /// main text leaves links out. `None` for every other page, whose hash is its main text's.
+    pub link_text: Option<String>,
     pub media_type: String,
     pub body: Vec<u8>,
     pub validators: Validators,
@@ -119,7 +122,10 @@ pub(super) fn page_item(page: FetchedPage) -> Result<Item, ConnectorError> {
     .flatten()
     .find_map(rfc3339)
     .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let text_hash = sha256_hex(page.main_text.as_bytes());
+    let text_hash = match &page.link_text {
+        Some(links) => sha256_hex(format!("{}\n{links}", page.main_text).as_bytes()),
+        None => sha256_hex(page.main_text.as_bytes()),
+    };
     let mut item = Item::new(page.key.clone(), "page", url.clone())
         .public()
         .with_title(page.fields.title.clone().unwrap_or_default())
@@ -374,6 +380,7 @@ mod tests {
                 ..Default::default()
             },
             main_text: "the main text".to_string(),
+            link_text: None,
             media_type: "text/html".to_string(),
             body: b"<html>raw</html>".to_vec(),
             validators: Validators {

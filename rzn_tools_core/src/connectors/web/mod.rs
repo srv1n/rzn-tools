@@ -261,12 +261,12 @@ impl WebConnector {
             .unwrap_or_else(|| "text/html".to_string());
         let base = url::Url::parse(&fetched.final_url)
             .map_err(|e| ConnectorError::Other(format!("final URL of {url}: {e}")))?;
-        let (main_text, fields, shell) = if media_type.contains("html") {
+        let (main_text, fields, verdict) = if media_type.contains("html") {
             let html = Html::parse_document(&text);
             let main_text = page_text(&html);
             let fields = page::read_fields(&html, &base);
-            let shell = page::empty_shell(&html, page::words(&main_text));
-            (main_text, fields, shell)
+            let verdict = page::verdict(&html, page::words(&main_text));
+            (main_text, fields, verdict)
         } else {
             let fields = page::PageFields {
                 title: text
@@ -275,7 +275,12 @@ impl WebConnector {
                     .map(|title| title.trim().to_string()),
                 ..Default::default()
             };
-            (text.clone(), fields, None)
+            (text.clone(), fields, page::Verdict::Page)
+        };
+        let (link_text, shell) = match verdict {
+            page::Verdict::Page => (None, None),
+            page::Verdict::LinkPage(links) => (Some(links), None),
+            page::Verdict::Shell(why) => (None, Some(why)),
         };
         debug!(
             target: "connector.web",
@@ -301,6 +306,7 @@ impl WebConnector {
             final_url: fetched.final_url,
             fields,
             main_text,
+            link_text,
             media_type,
             body: fetched.body,
             validators: fetched.validators,

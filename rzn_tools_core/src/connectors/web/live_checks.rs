@@ -130,7 +130,11 @@ fn saved_pages_classified() {
         let main = page_text(&html);
         let words = page::words(&main);
         let verdict = page::blocked(status, &body)
-            .or_else(|| page::empty_shell(&html, words))
+            .or_else(|| match page::verdict(&html, words) {
+                page::Verdict::Page => None,
+                page::Verdict::LinkPage(_) => Some("page by its links".to_string()),
+                page::Verdict::Shell(why) => Some(why),
+            })
             .unwrap_or_else(|| "page".to_string());
         println!(
             "{}\t{}\t{}\t{words}\t{verdict}\t{}",
