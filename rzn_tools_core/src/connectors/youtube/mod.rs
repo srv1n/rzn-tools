@@ -1629,7 +1629,13 @@ impl Connector for YouTubeConnector {
 
                 let limit = input.limit.clamp(1, 10) as usize;
 
-                let client = youtube_http_client(&self.egress, None, None)?;
+                let client = YouTubeClient {
+                    client: self.egress.client(|b| {
+                        b.user_agent("rzn-datasourcer/0.2.x youtube-connector")
+                            .timeout(std::time::Duration::from_secs(20))
+                    })?,
+                    budget: RequestBudget::new(None),
+                };
 
                 // If a concrete channel identifier was provided, normalize to UC... when possible.
                 let resolved_channel_id = if let Some(ch) = input.channel.as_deref() {
@@ -3657,6 +3663,17 @@ impl YouTubeClient {
     }
 }
 
+fn is_request_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source.is::<RequestLimitError>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 struct BudgetedRequest<'a> {
     builder: reqwest::RequestBuilder,
     budget: &'a RequestBudget,
@@ -3678,7 +3695,7 @@ impl<'a> BudgetedRequest<'a> {
         match self.builder.send().await {
             Ok(response) => Ok(response),
             Err(err) => {
-                if self.budget.reached() {
+                if is_request_limit_error(&err) {
                     Err(SendError::LimitReached)
                 } else {
                     Err(SendError::Http(err))
@@ -3765,22 +3782,27 @@ fn youtube_http_client(
     let budget = RequestBudget::new(max_requests);
     let redirect_budget = budget.clone();
     let client = egress.client(move |b| {
-        let redirect_budget = redirect_budget.clone();
-        b.user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+        let builder = b
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-        )
-        .default_headers(headers.clone())
-        .timeout(StdDuration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many redirects");
-            }
-            match redirect_budget.try_take() {
-                Ok(()) => attempt.follow(),
-                Err(_) => attempt.error(RequestLimitError),
-            }
-        }))
+            )
+            .default_headers(headers.clone())
+            .timeout(StdDuration::from_secs(20));
+        if redirect_budget.has_limit() {
+            let redirect_budget = redirect_budget.clone();
+            builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() > 10 {
+                    return attempt.error("too many redirects");
+                }
+                match redirect_budget.try_take() {
+                    Ok(()) => attempt.follow(),
+                    Err(_) => attempt.error(RequestLimitError),
+                }
+            }))
+        } else {
+            builder
+        }
     })?;
     Ok(YouTubeClient { client, budget })
 }
@@ -6739,5 +6761,225 @@ mod tests {
         assert!(batch.failed.is_empty());
         assert_eq!(batch.request_limit_reached, Some(false));
         assert_eq!(batch.requests_used, Some(2));
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_on_one_connector_enforce_independent_limits() {
+        let alpha_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let beta_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gamma_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a_hits = alpha_hits.clone();
+        let b_hits = beta_hits.clone();
+        let g_hits = gamma_hits.clone();
+
+        let (origin, _) = spawn_counting_server(move |req_line, body, _| {
+            if req_line.starts_with("GET /playlist?list=PLalpha") {
+                a_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("alp00000001", Some("alpha:2")),
+                );
+            }
+            if req_line.starts_with("GET /playlist?list=PLbeta") {
+                b_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("bet00000001", Some("beta:2")),
+                );
+            }
+            if req_line.starts_with("GET /playlist?list=PLgamma") {
+                g_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("gam00000001", Some("gamma:2")),
+                );
+            }
+            if req_line.starts_with("POST /youtubei/v1/browse") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let tok = parsed["continuation"].as_str().unwrap_or("");
+                if let Some((tag, idx_s)) = tok.split_once(':') {
+                    let idx: usize = idx_s.parse().unwrap_or(2);
+                    let (counter, prefix) = match tag {
+                        "alpha" => (&a_hits, "alp"),
+                        "beta" => (&b_hits, "bet"),
+                        _ => (&g_hits, "gam"),
+                    };
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let next = (idx < 7).then(|| format!("{tag}:{}", idx + 1));
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        playlist_continuation_json(&format!("{prefix}0000000{idx}"), next.as_deref()),
+                    );
+                }
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+
+        let (alpha, beta, gamma) = tokio::join!(
+            call_youtube_tool(
+                &connector,
+                "list",
+                json!({
+                    "source": "playlist",
+                    "playlist": "PLalpha",
+                    "output_format": "item_v2",
+                    "max_requests": 2
+                })
+            ),
+            call_youtube_tool(
+                &connector,
+                "list",
+                json!({
+                    "source": "playlist",
+                    "playlist": "PLbeta",
+                    "output_format": "item_v2",
+                    "max_requests": 4
+                })
+            ),
+            call_youtube_tool(
+                &connector,
+                "list",
+                json!({
+                    "source": "playlist",
+                    "playlist": "PLgamma",
+                    "output_format": "item_v2"
+                })
+            ),
+        );
+
+        assert_eq!(alpha_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let alpha_val = alpha.structured_content.unwrap();
+        assert_eq!(alpha_val["stop_reason"], "budget");
+        assert_eq!(alpha_val["request_limit_reached"], true);
+        assert_eq!(alpha_val["requests_used"], 2);
+        assert_eq!(alpha_val["items"].as_array().unwrap().len(), 2);
+
+        assert_eq!(beta_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let beta_val = beta.structured_content.unwrap();
+        assert_eq!(beta_val["stop_reason"], "budget");
+        assert_eq!(beta_val["request_limit_reached"], true);
+        assert_eq!(beta_val["requests_used"], 4);
+        assert_eq!(beta_val["items"].as_array().unwrap().len(), 4);
+
+        assert_eq!(gamma_hits.load(std::sync::atomic::Ordering::SeqCst), 7);
+        let gamma_val = gamma.structured_content.unwrap();
+        assert_eq!(gamma_val["stop_reason"], "exhausted");
+        assert_eq!(gamma_val["items"].as_array().unwrap().len(), 7);
+        assert!(gamma_val.get("request_limit_reached").is_none());
+        assert!(gamma_val.get("requests_used").is_none());
+    }
+
+    #[tokio::test]
+    async fn default_redirect_path_follows_10_hops_and_rejects_11() {
+        let (origin, hits) = spawn_counting_server(|req_line, _, _| {
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if path.starts_with("/playlist?list=PLten") {
+                return (302, vec![("Location".into(), "/ten/1".into())], String::new());
+            }
+            if let Some(step) = path.strip_prefix("/ten/").and_then(|s| s.parse::<usize>().ok()) {
+                if step < 10 {
+                    return (
+                        302,
+                        vec![("Location".into(), format!("/ten/{}", step + 1))],
+                        String::new(),
+                    );
+                }
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("ten00000001", None),
+                );
+            }
+            if path.starts_with("/playlist?list=PLeleven") {
+                return (
+                    302,
+                    vec![("Location".into(), "/eleven/1".into())],
+                    String::new(),
+                );
+            }
+            if let Some(step) = path
+                .strip_prefix("/eleven/")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if step < 11 {
+                    return (
+                        302,
+                        vec![("Location".into(), format!("/eleven/{}", step + 1))],
+                        String::new(),
+                    );
+                }
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("elv00000001", None),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+
+        // Without max_requests: 10 redirects succeed (1 initial + 10 hops = 11 requests).
+        let ten = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLten",
+                "output_format": "item_v2"
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 11);
+        let ten_val = ten.structured_content.unwrap();
+        assert_eq!(ten_val["stop_reason"], "exhausted");
+        assert_eq!(ten_val["items"].as_array().unwrap().len(), 1);
+        assert!(ten_val.get("request_limit_reached").is_none());
+        assert!(ten_val.get("requests_used").is_none());
+
+        // Without max_requests: 11 redirects fail with transport error (not budget).
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let eleven = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLeleven",
+                "output_format": "item_v2"
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 11);
+        let eleven_val = eleven.structured_content.unwrap();
+        assert_eq!(eleven_val["stop_reason"], "error");
+        assert!(eleven_val.get("request_limit_reached").is_none());
+
+        // With max_requests: 15, 11 redirects still fail as transport error (not budget),
+        // proving RequestLimitError is matched by error type rather than budget state.
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let eleven_capped = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLeleven",
+                "output_format": "item_v2",
+                "max_requests": 15
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 11);
+        let eleven_capped_val = eleven_capped.structured_content.unwrap();
+        assert_eq!(eleven_capped_val["stop_reason"], "error");
+        assert_eq!(eleven_capped_val["request_limit_reached"], false);
+        assert_eq!(eleven_capped_val["requests_used"], 11);
     }
 }
