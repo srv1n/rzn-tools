@@ -7,12 +7,18 @@ use tokio::process::Command;
 
 use crate::error::ConnectorError;
 
+#[cfg(test)]
+pub(super) static YT_DLP_INVOCATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Runs `yt-dlp -J` for one video and returns its info JSON. With a proxy, yt-dlp gets
 /// `--proxy`, and the proxy URL is scrubbed from any error text.
 pub(super) async fn video_info(
     proxy_url: Option<&str>,
     video_id: &str,
 ) -> Result<Value, ConnectorError> {
+    #[cfg(test)]
+    YT_DLP_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("-J")
         .arg("--ignore-config")

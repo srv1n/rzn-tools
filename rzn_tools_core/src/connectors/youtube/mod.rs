@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use url::{form_urlencoded, Url};
@@ -83,6 +84,10 @@ pub struct GetVideoDetailsInput {
     /// Output format: 'raw' (default), 'item_v2' for ingestion, or 'display_v1'
     #[serde(default)]
     pub output_format: OutputFormat,
+    /// Optional hard cap on outgoing HTTP requests for this call (including redirects and retries).
+    /// When set, the call stops cleanly before exceeding the cap and disables the yt-dlp fallback.
+    #[serde(default)]
+    pub max_requests: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -167,6 +172,10 @@ pub struct ListVideosInput {
     /// Output format: 'raw' (default), 'item_v2' for ingestion, or 'display_v1'
     #[serde(default)]
     pub output_format: OutputFormat,
+    /// Optional hard cap on outgoing HTTP requests for this call (including redirects and retries).
+    /// When set, the call stops cleanly before exceeding the cap and disables the yt-dlp fallback.
+    #[serde(default)]
+    pub max_requests: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Clone)]
@@ -204,6 +213,12 @@ pub struct ListVideosOutput {
     pub stop_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// True when `max_requests` was set and the call stopped at the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limit_reached: Option<bool>,
+    /// Outgoing HTTP requests sent by this call, reported when `max_requests` was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_used: Option<u32>,
 }
 
 fn default_resolve_limit() -> u64 {
@@ -660,6 +675,10 @@ pub struct YouTubeContent {
     /// "ip_blocked", "bot_check"). Absent when a transcript was successfully fetched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limit_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_used: Option<u32>,
 }
 
 /// Concise version of YouTubeContent for token efficiency
@@ -672,6 +691,10 @@ pub struct YouTubeContentConcise {
     pub chapters: Vec<ChapterContentConcise>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limit_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_used: Option<u32>,
 }
 
 /// Concise chapter content - just heading and content
@@ -780,6 +803,7 @@ pub struct ChapterContent {
 pub struct YouTubeConnector {
     cookie_header: Option<String>,
     egress: Egress,
+    origin: String,
 }
 
 // The broker retries a per-key "blocked:" answer with the fallback profile
@@ -803,6 +827,7 @@ impl YouTubeConnector {
         let mut connector = YouTubeConnector {
             cookie_header: None,
             egress: Egress::default(),
+            origin: YOUTUBE_ORIGIN.to_string(),
         };
 
         if let Some(auth) = auth {
@@ -810,6 +835,12 @@ impl YouTubeConnector {
         }
 
         Ok(connector)
+    }
+
+    #[cfg(test)]
+    fn with_origin(mut self, origin: impl Into<String>) -> Self {
+        self.origin = origin.into();
+        self
     }
 }
 
@@ -1198,6 +1229,7 @@ impl Connector for YouTubeConnector {
                     YouTubeGetTarget::Playlist(playlist) => {
                         return list_videos_call_result(
                             &self.egress,
+                            &self.origin,
                             ListVideosInput {
                                 source: ListSource::Playlist,
                                 channel: None,
@@ -1208,6 +1240,7 @@ impl Connector for YouTubeConnector {
                                 published_after: None,
                                 published_within_days: None,
                                 output_format: input.output_format,
+                                max_requests: input.max_requests,
                             },
                         )
                         .await;
@@ -1215,6 +1248,7 @@ impl Connector for YouTubeConnector {
                     YouTubeGetTarget::Channel(channel) => {
                         return list_videos_call_result(
                             &self.egress,
+                            &self.origin,
                             ListVideosInput {
                                 source: ListSource::Channel,
                                 channel: Some(channel),
@@ -1225,26 +1259,49 @@ impl Connector for YouTubeConnector {
                                 published_after: None,
                                 published_within_days: None,
                                 output_format: input.output_format,
+                                max_requests: input.max_requests,
                             },
                         )
                         .await;
                     }
                 };
                 let want_item = input.output_format == OutputFormat::ItemV2;
-                if let Some(block) =
+                let has_limit = input.max_requests.is_some();
+                let client = youtube_http_client(
+                    &self.egress,
+                    self.cookie_header.as_deref(),
+                    input.max_requests,
+                )?;
+                if let Some(mut block) =
                     channel_proxy_block(&self.egress, input.channel_video, &video_id)
                 {
+                    if has_limit {
+                        block.request_limit_reached = Some(false);
+                        block.requests_used = Some(0);
+                    }
                     return structured_result(&block);
                 }
-                let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
-                let watch_html = fetch_youtube_watch_html(&client, &video_id).await?;
+                let watch_html =
+                    match fetch_youtube_watch_html(&client, &self.origin, &video_id).await {
+                        Ok(html) => html,
+                        Err(WatchHtmlError::LimitReached) => {
+                            return get_request_limit_result(
+                                &video_id,
+                                want_item,
+                                input.response_format,
+                                client.budget(),
+                                None,
+                            );
+                        }
+                        Err(WatchHtmlError::Connector(err)) => return Err(err),
+                    };
                 let mut player = extract_player_response(&watch_html);
                 let page_refused = watch_refusal(&watch_html, player.as_ref().ok())
                     .is_some_and(|(code, _)| code == BOT_CHECK);
                 if page_refused && !input.channel_video {
                     match player_behind_bot_check(
                         &client,
-                        YOUTUBE_ORIGIN,
+                        &self.origin,
                         &watch_html,
                         player.as_ref().ok(),
                         &video_id,
@@ -1252,18 +1309,39 @@ impl Connector for YouTubeConnector {
                     .await
                     {
                         Ok(answer) => player = Ok(answer),
+                        Err((REQUEST_LIMIT, _)) => {
+                            return get_request_limit_result(
+                                &video_id,
+                                want_item,
+                                input.response_format,
+                                client.budget(),
+                                None,
+                            );
+                        }
                         Err((code, detail)) => {
                             tracing::warn!(reason = code, detail = %detail, video_id = %video_id, "visionOS player gave no video");
                         }
                     }
                 }
+                if client.budget().reached() {
+                    return get_request_limit_result(
+                        &video_id,
+                        want_item,
+                        input.response_format,
+                        client.budget(),
+                        None,
+                    );
+                }
                 if want_item {
                     // Per key: a video YouTube says is gone answers `gone`; one it will not
                     // play for another reason is a typed failure, never a deletion.
                     if let Some((code, reason)) = watch_refusal(&watch_html, player.as_ref().ok()) {
-                        return structured_result(&item_v2::unplayable_answer(
-                            &video_id, code, &reason,
-                        ));
+                        let mut batch = item_v2::unplayable_answer(&video_id, code, &reason);
+                        if has_limit {
+                            batch.request_limit_reached = Some(client.budget().reached());
+                            batch.requests_used = Some(client.budget().used());
+                        }
+                        return structured_result(&batch);
                     }
                 }
                 let player = player?;
@@ -1280,7 +1358,7 @@ impl Connector for YouTubeConnector {
                     // an unattended channel job to an external downloader.
                     fetch_player_captions(
                         &client,
-                        YOUTUBE_ORIGIN,
+                        &self.origin,
                         &player,
                         &video_id,
                         player.get("captions").map(|_| watch_html.as_str()),
@@ -1291,6 +1369,7 @@ impl Connector for YouTubeConnector {
                     fetch_transcript_with_fallback(
                         &client,
                         &self.egress,
+                        &self.origin,
                         &player,
                         &video_id,
                         (!page_refused).then_some(watch_html.as_str()),
@@ -1298,6 +1377,9 @@ impl Connector for YouTubeConnector {
                     .await
                 };
                 if want_item {
+                    if client.budget().reached() {
+                        return structured_result(&request_limit_batch(&video_id, client.budget()));
+                    }
                     let fetched = match &transcript {
                         Ok(fetched) => Ok((
                             fetched.segments.as_slice(),
@@ -1315,12 +1397,36 @@ impl Connector for YouTubeConnector {
                         }
                     };
                     if input.channel_video && matches!(fetched, Err("transcripts_disabled")) {
-                        return structured_result(&item_v2::description_item(&video_id, &video_info));
+                        let item = item_v2::description_item(&video_id, &video_info);
+                        if has_limit {
+                            let mut batch = crate::item::ItemsBatch::default();
+                            batch.items.push(item);
+                            batch.request_limit_reached = Some(false);
+                            batch.requests_used = Some(client.budget().used());
+                            return structured_result(&batch);
+                        }
+                        return structured_result(&item);
                     }
                     // A video without captions yet is owed, not gone: a typed failure per key.
                     return match item_v2::video_answer(&video_id, &video_info, fetched) {
-                        Ok(item) => structured_result(&item),
-                        Err(batch) => structured_result(&batch),
+                        Ok(item) => {
+                            if has_limit {
+                                let mut batch = crate::item::ItemsBatch::default();
+                                batch.items.push(item);
+                                batch.request_limit_reached = Some(false);
+                                batch.requests_used = Some(client.budget().used());
+                                structured_result(&batch)
+                            } else {
+                                structured_result(&item)
+                            }
+                        }
+                        Err(mut batch) => {
+                            if has_limit {
+                                batch.request_limit_reached = Some(client.budget().reached());
+                                batch.requests_used = Some(client.budget().used());
+                            }
+                            structured_result(&batch)
+                        }
                     };
                 }
                 let (chapters_out, transcript_out) = match transcript {
@@ -1362,6 +1468,15 @@ impl Connector for YouTubeConnector {
                     None
                 };
 
+                let (request_limit_reached, requests_used) = if has_limit {
+                    (
+                        Some(client.budget().reached()),
+                        Some(client.budget().used()),
+                    )
+                } else {
+                    (None, None)
+                };
+
                 // Return concise or detailed based on response_format
                 if input.response_format == ResponseFormat::Concise {
                     let concise_chapters: Vec<ChapterContentConcise> = chapters_out
@@ -1376,6 +1491,8 @@ impl Connector for YouTubeConnector {
                         transcript: transcript_out,
                         chapters: concise_chapters,
                         transcript_unavailable_reason: reason_for_response,
+                        request_limit_reached,
+                        requests_used,
                     };
                     let text = serde_json::to_string(&youtube_content)?;
                     Ok(structured_result_with_text(&youtube_content, Some(text))?)
@@ -1387,6 +1504,8 @@ impl Connector for YouTubeConnector {
                         transcript: transcript_out,
                         chapters: chapters_out,
                         transcript_unavailable_reason: reason_for_response,
+                        request_limit_reached,
+                        requests_used,
                     };
                     let text = serde_json::to_string(&youtube_content)?;
                     Ok(structured_result_with_text(&youtube_content, Some(text))?)
@@ -1396,7 +1515,8 @@ impl Connector for YouTubeConnector {
                 let input: SearchVideosInput = serde_json::from_value(Value::Object(args_map))
                     .map_err(|e| ConnectorError::InvalidParams(e.to_string()))?;
 
-                let client = youtube_http_client(&self.egress, self.cookie_header.as_deref())?;
+                let client =
+                    youtube_http_client(&self.egress, self.cookie_header.as_deref(), None)?;
                 let mut mapped_results = search_youtube_native(
                     &client,
                     &input.query,
@@ -1481,7 +1601,7 @@ impl Connector for YouTubeConnector {
             "list" => {
                 let input: ListVideosInput = serde_json::from_value(Value::Object(args_map))
                     .map_err(|e| ConnectorError::InvalidParams(e.to_string()))?;
-                list_videos_call_result(&self.egress, input).await
+                list_videos_call_result(&self.egress, &self.origin, input).await
             }
             "resolve_channel" => {
                 let input: ResolveChannelInput = serde_json::from_value(Value::Object(args_map))
@@ -1509,14 +1629,14 @@ impl Connector for YouTubeConnector {
 
                 let limit = input.limit.clamp(1, 10) as usize;
 
-                let client = self.egress.client(|b| {
-                    b.user_agent("rzn-datasourcer/0.2.x youtube-connector")
-                        .timeout(std::time::Duration::from_secs(20))
-                })?;
+                let client = youtube_http_client(&self.egress, None, None)?;
 
                 // If a concrete channel identifier was provided, normalize to UC... when possible.
                 let resolved_channel_id = if let Some(ch) = input.channel.as_deref() {
-                    resolve_channel_id_best_effort(&client, ch).await
+                    resolve_channel_id_best_effort(&client, &self.origin, ch)
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
                     None
                 };
@@ -1580,11 +1700,12 @@ enum YouTubeGetTarget {
 
 async fn list_videos_call_result(
     egress: &Egress,
+    origin: &str,
     input: ListVideosInput,
 ) -> Result<CallToolResult, ConnectorError> {
     let output_format = input.output_format;
     let listing = item_v2::listing_kind(&input, effective_list_source(&input)?);
-    let (mut out, end) = list_videos_page(egress, &input).await?;
+    let (mut out, end) = list_videos_page(egress, origin, &input).await?;
 
     if output_format == OutputFormat::ItemV2 {
         return structured_result(&item_v2::listing_page(listing, &out, end));
@@ -1599,8 +1720,9 @@ async fn list_videos_call_result(
         }
         ListEnd::Exhausted => out.stop_reason = Some("exhausted".to_string()),
         ListEnd::Limit => out.stop_reason = Some("limit".to_string()),
+        ListEnd::Budget => out.stop_reason = Some("budget".to_string()),
     }
-    if out.entries.is_empty() && input.cursor.is_none() {
+    if out.entries.is_empty() && input.cursor.is_none() && out.stop_reason.as_deref() != Some("budget") {
         return Err(ConnectorError::Other(EMPTY_LIST_MESSAGE.to_string()));
     }
     let text = serde_json::to_string(&out)?;
@@ -1612,10 +1734,12 @@ const EMPTY_LIST_MESSAGE: &str = "YouTube list page did not contain any video en
 /// One call of the list tool: a page of the walk, or all of it when no `page_size` is given.
 async fn list_videos_page(
     egress: &Egress,
+    origin: &str,
     input: &ListVideosInput,
 ) -> Result<(ListVideosOutput, ListEnd), ConnectorError> {
     let source = effective_list_source(input)?;
-    let client = youtube_http_client(egress, None)?;
+    let has_limit = input.max_requests.is_some();
+    let client = youtube_http_client(egress, None, input.max_requests)?;
 
     let published_after = if let Some(days) = input.published_within_days {
         Some(Utc::now() - Duration::days(days as i64))
@@ -1630,18 +1754,36 @@ async fn list_videos_page(
                     "source='channel' requires 'channel'".to_string(),
                 ));
             };
-            let cid = resolve_channel_id_best_effort(&client, ch)
-                .await
-                .ok_or_else(|| {
-                    ConnectorError::InvalidInput(
+            let cid = match resolve_channel_id_best_effort(&client, origin, ch).await {
+                Ok(Some(cid)) => cid,
+                Ok(None) => {
+                    return Err(ConnectorError::InvalidInput(
                         "Could not resolve channel_id from channel input. Provide a UC... channel \
                          ID, handle, or channel URL."
                             .to_string(),
-                    )
-                })?;
+                    ));
+                }
+                Err(RequestLimitReached) => {
+                    return Ok((
+                        ListVideosOutput {
+                            entries: Vec::new(),
+                            source,
+                            channel_id: None,
+                            channel_title: None,
+                            playlist_id: None,
+                            playlist_title: None,
+                            stop_reason: None,
+                            next_cursor: None,
+                            request_limit_reached: has_limit.then_some(true),
+                            requests_used: has_limit.then(|| client.budget().used()),
+                        },
+                        ListEnd::Budget,
+                    ));
+                }
+            };
             (
                 format!("channel:{cid}"),
-                format!("https://www.youtube.com/channel/{cid}/videos?hl=en"),
+                format!("{origin}/channel/{cid}/videos?hl=en"),
                 Some(cid),
                 None,
             )
@@ -1661,7 +1803,7 @@ async fn list_videos_page(
             })?;
             (
                 format!("playlist:{pid}"),
-                format!("https://www.youtube.com/playlist?list={pid}&hl=en"),
+                format!("{origin}/playlist?list={pid}&hl=en"),
                 None,
                 Some(pid),
             )
@@ -1670,6 +1812,7 @@ async fn list_videos_page(
 
     let pages = LivePages {
         client: &client,
+        origin,
         url,
         source,
     };
@@ -1708,6 +1851,8 @@ async fn list_videos_page(
             playlist_title,
             stop_reason: None,
             next_cursor: None,
+            request_limit_reached: has_limit.then(|| client.budget().reached()),
+            requests_used: has_limit.then(|| client.budget().used()),
         },
         page.end,
     ))
@@ -1918,21 +2063,32 @@ fn extract_playlist_id_from_str(s: &str) -> Option<String> {
     None
 }
 
-async fn resolve_channel_id_best_effort(client: &HttpClient, channel: &str) -> Option<String> {
+async fn resolve_channel_id_best_effort(
+    client: &YouTubeClient,
+    origin: &str,
+    channel: &str,
+) -> Result<Option<String>, RequestLimitReached> {
     if let Some(cid) = extract_channel_id_from_str(channel) {
-        return Some(cid);
+        return Ok(Some(cid));
     }
 
     let trimmed = channel.trim();
     let url = if trimmed.starts_with("@") {
-        format!("https://www.youtube.com/{}", trimmed)
+        format!("{origin}/{}", trimmed)
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
-        format!("https://www.youtube.com/{}", trimmed)
+        format!("{origin}/{}", trimmed)
     };
 
-    let html = client.get(url).send().await.ok()?.text().await.ok()?;
+    let response = match client.get(url).send().await {
+        Ok(resp) => resp,
+        Err(SendError::LimitReached) => return Err(RequestLimitReached),
+        Err(SendError::Http(_)) => return Ok(None),
+    };
+    let Ok(html) = response.text().await else {
+        return Ok(None);
+    };
 
     static CHANNEL_ID_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r#""channelId"\s*:\s*"(?P<id>UC[a-zA-Z0-9_-]{10,})""#).expect("channelId regex")
@@ -1945,11 +2101,11 @@ async fn resolve_channel_id_best_effort(client: &HttpClient, channel: &str) -> O
         Regex::new(r#""browseId"\s*:\s*"(?P<id>UC[a-zA-Z0-9_-]{10,})""#).expect("browseId regex")
     });
 
-    CANONICAL_CHANNEL_RE
+    Ok(CANONICAL_CHANNEL_RE
         .captures(&html)
         .or_else(|| CHANNEL_ID_RE.captures(&html))
         .or_else(|| BROWSE_ID_RE.captures(&html))
-        .and_then(|c| c.name("id").map(|m| m.as_str().to_string()))
+        .and_then(|c| c.name("id").map(|m| m.as_str().to_string())))
 }
 
 const YOUTUBE_WEB_CLIENT_VERSION: &str = "2.20260114.08.00";
@@ -1982,6 +2138,8 @@ pub(super) enum ListEnd {
     Exhausted,
     /// The caller's total cap or the connector's own page bound cut the walk short.
     Limit,
+    /// The caller's `max_requests` cap stopped the walk before its end.
+    Budget,
     /// A sign-in, a consent page or a bot check answered instead of the listing.
     Challenge(String),
     Error(GetError),
@@ -2170,20 +2328,24 @@ trait ListPages {
         &self,
         config: &YouTubeInnertubeConfig,
         token: &str,
-    ) -> Result<Value, GetError>;
+    ) -> Result<Value, ListEnd>;
 }
 
 struct LivePages<'a> {
-    client: &'a HttpClient,
+    client: &'a YouTubeClient,
+    origin: &'a str,
     url: String,
     source: ListSource,
 }
 
 impl ListPages for LivePages<'_> {
     async fn initial(&self) -> Result<YouTubeListInitialPage, ListEnd> {
-        let response = checked_response(self.client.get(&self.url).send().await)
-            .await
-            .map_err(ListEnd::Error)?;
+        let sent = match self.client.get(&self.url).send().await {
+            Ok(resp) => Ok(resp),
+            Err(SendError::LimitReached) => return Err(ListEnd::Budget),
+            Err(SendError::Http(err)) => Err(err),
+        };
+        let response = checked_response(sent).await.map_err(ListEnd::Error)?;
         let url = response.url().clone();
         let html = response
             .text()
@@ -2196,34 +2358,40 @@ impl ListPages for LivePages<'_> {
         &self,
         config: &YouTubeInnertubeConfig,
         token: &str,
-    ) -> Result<Value, GetError> {
+    ) -> Result<Value, ListEnd> {
         let url = format!(
-            "https://www.youtube.com/youtubei/v1/browse?key={}&prettyPrint=false",
-            config.api_key
+            "{}/youtubei/v1/browse?key={}&prettyPrint=false",
+            self.origin, config.api_key
         );
         let mut request = self
             .client
             .post(url)
             .header("content-type", "application/json")
-            .header("origin", "https://www.youtube.com")
+            .header("origin", YOUTUBE_ORIGIN)
             .header("x-youtube-client-name", &config.client_name)
             .header("x-youtube-client-version", &config.client_version)
             .header("user-agent", &config.user_agent);
         if let Some(visitor_data) = config.visitor_data.as_deref() {
             request = request.header("x-goog-visitor-id", visitor_data);
         }
-        let sent = request
+        let sent = match request
             .json(&json!({
                 "context": config.context,
                 "continuation": token,
             }))
             .send()
-            .await;
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(SendError::LimitReached) => return Err(ListEnd::Budget),
+            Err(SendError::Http(err)) => Err(err),
+        };
         checked_response(sent)
-            .await?
+            .await
+            .map_err(ListEnd::Error)?
             .json()
             .await
-            .map_err(body_error)
+            .map_err(|error| ListEnd::Error(body_error(error)))
     }
 }
 
@@ -2307,7 +2475,7 @@ async fn list_page<P: ListPages>(
         None => initial.root,
         Some(token) => match pages.continuation(&config, token).await {
             Ok(page) => page,
-            Err(error) => return Ok(stopped(Vec::new(), title, ListEnd::Error(error))),
+            Err(end) => return Ok(stopped(Vec::new(), title, end)),
         },
     };
 
@@ -2386,19 +2554,19 @@ async fn list_page<P: ListPages>(
         }
         native = match pages.continuation(&config, &next).await {
             Ok(page) => page,
-            Err(error) => break ListEnd::Error(error),
+            Err(end) => break end,
         };
     };
 
     Ok(stopped(out, title, end))
 }
 
-async fn fetch_youtube_html(client: &HttpClient, url: &str) -> Result<String, ConnectorError> {
+async fn fetch_youtube_html(client: &YouTubeClient, url: &str) -> Result<String, ConnectorError> {
     client
         .get(url)
         .send()
         .await
-        .map_err(ConnectorError::HttpRequest)?
+        .map_err(SendError::into_connector_error)?
         .error_for_status()
         .map_err(ConnectorError::HttpRequest)?
         .text()
@@ -3142,7 +3310,7 @@ fn lockup_metadata_text_parts(renderer: &Value) -> Vec<String> {
 }
 
 async fn search_youtube_native(
-    client: &HttpClient,
+    client: &YouTubeClient,
     query: &str,
     category: SearchCategory,
     limit: usize,
@@ -3366,10 +3534,225 @@ fn parse_abbreviated_count(raw: &str) -> u64 {
     (number.parse::<f64>().unwrap_or_default() * multiplier) as u64
 }
 
+const REQUEST_LIMIT: &str = "request_limit";
+
+#[derive(Debug, Clone, Copy)]
+struct RequestLimitReached;
+
+#[derive(Debug)]
+struct RequestLimitError;
+
+impl std::fmt::Display for RequestLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YouTube request limit reached")
+    }
+}
+
+impl std::error::Error for RequestLimitError {}
+
+/// Shared per-call counter and hard ceiling for every outgoing HTTP request (including retries
+/// and each redirect hop). A slot is reserved before any request leaves the process.
+#[derive(Clone, Debug)]
+struct RequestBudget {
+    used: Arc<AtomicU32>,
+    limit: Option<u32>,
+    reached: Arc<AtomicBool>,
+}
+
+impl RequestBudget {
+    fn new(limit: Option<u32>) -> Self {
+        Self {
+            used: Arc::new(AtomicU32::new(0)),
+            limit,
+            reached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn has_limit(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    fn used(&self) -> u32 {
+        self.used.load(AtomicOrdering::SeqCst)
+    }
+
+    fn reached(&self) -> bool {
+        self.reached.load(AtomicOrdering::SeqCst)
+    }
+
+    fn try_take(&self) -> Result<(), RequestLimitReached> {
+        match self.limit {
+            None => {
+                self.used.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(())
+            }
+            Some(limit) => {
+                let mut current = self.used.load(AtomicOrdering::SeqCst);
+                loop {
+                    if current >= limit {
+                        self.reached.store(true, AtomicOrdering::SeqCst);
+                        return Err(RequestLimitReached);
+                    }
+                    match self.used.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        AtomicOrdering::SeqCst,
+                        AtomicOrdering::SeqCst,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(observed) => current = observed,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SendError {
+    LimitReached,
+    Http(reqwest::Error),
+}
+
+impl SendError {
+    fn into_connector_error(self) -> ConnectorError {
+        match self {
+            SendError::LimitReached => {
+                ConnectorError::Other("YouTube request limit reached".to_string())
+            }
+            SendError::Http(err) => ConnectorError::HttpRequest(err),
+        }
+    }
+}
+
+/// Outbound HTTP client for one YouTube call. The inner `reqwest::Client` stays private so every
+/// request and redirect hop goes through the shared [`RequestBudget`].
+#[derive(Clone)]
+struct YouTubeClient {
+    client: HttpClient,
+    budget: RequestBudget,
+}
+
+impl YouTubeClient {
+    fn get(&self, url: impl reqwest::IntoUrl) -> BudgetedRequest<'_> {
+        BudgetedRequest {
+            builder: self.client.get(url),
+            budget: &self.budget,
+        }
+    }
+
+    fn post(&self, url: impl reqwest::IntoUrl) -> BudgetedRequest<'_> {
+        BudgetedRequest {
+            builder: self.client.post(url),
+            budget: &self.budget,
+        }
+    }
+
+    fn budget(&self) -> &RequestBudget {
+        &self.budget
+    }
+
+    fn has_limit(&self) -> bool {
+        self.budget.has_limit()
+    }
+}
+
+struct BudgetedRequest<'a> {
+    builder: reqwest::RequestBuilder,
+    budget: &'a RequestBudget,
+}
+
+impl<'a> BudgetedRequest<'a> {
+    fn header(mut self, key: &str, value: impl AsRef<str>) -> Self {
+        self.builder = self.builder.header(key, value.as_ref());
+        self
+    }
+
+    fn json<T: Serialize + ?Sized>(mut self, json: &T) -> Self {
+        self.builder = self.builder.json(json);
+        self
+    }
+
+    async fn send(self) -> Result<reqwest::Response, SendError> {
+        self.budget.try_take().map_err(|_| SendError::LimitReached)?;
+        match self.builder.send().await {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                if self.budget.reached() {
+                    Err(SendError::LimitReached)
+                } else {
+                    Err(SendError::Http(err))
+                }
+            }
+        }
+    }
+}
+
+enum WatchHtmlError {
+    LimitReached,
+    Connector(ConnectorError),
+}
+
+fn request_limit_batch(video_id: &str, budget: &RequestBudget) -> crate::item::ItemsBatch {
+    let mut batch = crate::item::ItemsBatch::default();
+    batch.failed.insert(
+        item_v2::video_key(video_id),
+        GetError {
+            class: GetErrorClass::Transient,
+            retry_after_s: None,
+            code: Some(REQUEST_LIMIT.to_string()),
+            message: Some("request limit reached".to_string()),
+        },
+    );
+    batch.request_limit_reached = Some(true);
+    batch.requests_used = Some(budget.used());
+    batch
+}
+
+fn get_request_limit_result(
+    video_id: &str,
+    want_item: bool,
+    response_format: ResponseFormat,
+    budget: &RequestBudget,
+    info: Option<&YouTubeVideoDetails>,
+) -> Result<CallToolResult, ConnectorError> {
+    if want_item {
+        return structured_result(&request_limit_batch(video_id, budget));
+    }
+    let title = info.map(|i| i.title.clone()).unwrap_or_default();
+    let description = info.map(|i| i.description.clone()).unwrap_or_default();
+    if response_format == ResponseFormat::Concise {
+        let out = YouTubeContentConcise {
+            title,
+            transcript: None,
+            chapters: Vec::new(),
+            transcript_unavailable_reason: Some(REQUEST_LIMIT.to_string()),
+            request_limit_reached: Some(true),
+            requests_used: Some(budget.used()),
+        };
+        let text = serde_json::to_string(&out)?;
+        structured_result_with_text(&out, Some(text))
+    } else {
+        let out = YouTubeContent {
+            id: video_id.to_string(),
+            title,
+            description,
+            transcript: None,
+            chapters: Vec::new(),
+            transcript_unavailable_reason: Some(REQUEST_LIMIT.to_string()),
+            request_limit_reached: Some(true),
+            requests_used: Some(budget.used()),
+        };
+        let text = serde_json::to_string(&out)?;
+        structured_result_with_text(&out, Some(text))
+    }
+}
+
 fn youtube_http_client(
     egress: &Egress,
     cookie_header: Option<&str>,
-) -> Result<HttpClient, ConnectorError> {
+    max_requests: Option<u32>,
+) -> Result<YouTubeClient, ConnectorError> {
     let mut headers = HeaderMap::new();
     if let Some(cookie) = cookie_header {
         headers.insert(
@@ -3379,31 +3762,48 @@ fn youtube_http_client(
             })?,
         );
     }
-    egress.client(|b| {
+    let budget = RequestBudget::new(max_requests);
+    let redirect_budget = budget.clone();
+    let client = egress.client(move |b| {
+        let redirect_budget = redirect_budget.clone();
         b.user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
         )
         .default_headers(headers.clone())
         .timeout(StdDuration::from_secs(20))
-    })
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            match redirect_budget.try_take() {
+                Ok(()) => attempt.follow(),
+                Err(_) => attempt.error(RequestLimitError),
+            }
+        }))
+    })?;
+    Ok(YouTubeClient { client, budget })
 }
 
 async fn fetch_youtube_watch_html(
-    client: &HttpClient,
+    client: &YouTubeClient,
+    origin: &str,
     video_id: &str,
-) -> Result<String, ConnectorError> {
-    let watch_url = format!("https://www.youtube.com/watch?v={}&hl=en", video_id);
-    client
-        .get(watch_url)
-        .send()
-        .await
-        .map_err(ConnectorError::HttpRequest)?
+) -> Result<String, WatchHtmlError> {
+    let watch_url = format!("{origin}/watch?v={video_id}&hl=en");
+    let response = match client.get(watch_url).send().await {
+        Ok(resp) => resp,
+        Err(SendError::LimitReached) => return Err(WatchHtmlError::LimitReached),
+        Err(SendError::Http(err)) => {
+            return Err(WatchHtmlError::Connector(ConnectorError::HttpRequest(err)))
+        }
+    };
+    response
         .error_for_status()
-        .map_err(ConnectorError::HttpRequest)?
+        .map_err(|err| WatchHtmlError::Connector(ConnectorError::HttpRequest(err)))?
         .text()
         .await
-        .map_err(ConnectorError::HttpRequest)
+        .map_err(|err| WatchHtmlError::Connector(ConnectorError::HttpRequest(err)))
 }
 
 fn extract_player_response(watch_html: &str) -> Result<Value, ConnectorError> {
@@ -3644,20 +4044,26 @@ const EMPTY_TRANSCRIPT: &str = "empty_transcript";
 /// own caption URLs come back empty without a proof-of-origin token since late 2026.
 /// `watch_html` is `None` when `player` is already the visionOS one.
 async fn fetch_transcript_with_fallback(
-    client: &HttpClient,
+    client: &YouTubeClient,
     egress: &Egress,
+    origin: &str,
     player: &Value,
     video_id: &str,
     watch_html: Option<&str>,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
     let failure = match fetch_player_captions(
-        client, YOUTUBE_ORIGIN, player, video_id, watch_html, false,
+        client, origin, player, video_id, watch_html, false,
     )
     .await
     {
         Ok(transcript) => return Ok(transcript),
         Err(failure) => failure,
     };
+    // With a request limit set, the yt-dlp subprocess is disabled because its requests
+    // cannot be counted against the shared budget.
+    if client.has_limit() {
+        return Err(failure);
+    }
     match fetch_transcript_via_yt_dlp(client, egress, video_id).await {
         Ok(transcript) => Ok(transcript),
         Err(fallback) => {
@@ -3669,7 +4075,7 @@ async fn fetch_transcript_with_fallback(
 
 /// The captions of `player`, then of the visionOS player.
 async fn fetch_player_captions(
-    client: &HttpClient,
+    client: &YouTubeClient,
     origin: &str,
     player: &Value,
     video_id: &str,
@@ -3678,6 +4084,7 @@ async fn fetch_player_captions(
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
     let primary = match fetch_transcript_from_player(client, player, channel_video).await {
         Ok(transcript) => return Ok(transcript),
+        Err(primary) if primary.0 == REQUEST_LIMIT => return Err(primary),
         Err(primary) if channel_video && primary.0 == BOT_CHECK => return Err(primary),
         Err(primary) => primary,
     };
@@ -3704,6 +4111,9 @@ fn caption_failure(
     second: (&'static str, String),
     channel_video: bool,
 ) -> (&'static str, String) {
+    if second.0 == REQUEST_LIMIT {
+        return second;
+    }
     if second.0 == BOT_CHECK && (channel_video || primary.0 != "transcripts_disabled") {
         second
     } else {
@@ -3715,7 +4125,7 @@ fn caption_failure(
 /// player has no dates, so they come from the page when it holds any; otherwise the video has none,
 /// and none is made up.
 async fn player_behind_bot_check(
-    client: &HttpClient,
+    client: &YouTubeClient,
     origin: &str,
     watch_html: &str,
     page_player: Option<&Value>,
@@ -3748,7 +4158,7 @@ fn page_visitor_id(html: &str) -> Option<String> {
 }
 
 async fn fetch_visionos_player(
-    client: &HttpClient,
+    client: &YouTubeClient,
     origin: &str,
     watch_html: &str,
     video_id: &str,
@@ -3756,7 +4166,7 @@ async fn fetch_visionos_player(
     let failed = |error: String| ("upstream_request_failed", error);
     let visitor_id = page_visitor_id(watch_html)
         .ok_or_else(|| failed("the watch page held no visitor id".to_string()))?;
-    let response = client
+    let response = match client
         .post(format!("{origin}/youtubei/v1/player?prettyPrint=false"))
         .header("user-agent", VISIONOS_USER_AGENT)
         .header("x-goog-visitor-id", visitor_id)
@@ -3778,13 +4188,18 @@ async fn fetch_visionos_player(
         }))
         .send()
         .await
-        .and_then(|response| response.error_for_status())
-        .map_err(|e| failed(e.to_string()))?;
+    {
+        Ok(resp) => resp.error_for_status().map_err(|e| failed(e.to_string()))?,
+        Err(SendError::LimitReached) => {
+            return Err((REQUEST_LIMIT, "request limit reached".to_string()))
+        }
+        Err(SendError::Http(e)) => return Err(failed(e.to_string())),
+    };
     response.json().await.map_err(|e| failed(e.to_string()))
 }
 
 async fn fetch_transcript_from_player(
-    client: &HttpClient,
+    client: &YouTubeClient,
     player: &Value,
     channel_video: bool,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
@@ -3836,7 +4251,7 @@ fn extract_caption_tracks(player: &Value) -> Result<Vec<TimedTextTrack>, Connect
 }
 
 async fn fetch_transcript_via_yt_dlp(
-    client: &HttpClient,
+    client: &YouTubeClient,
     egress: &Egress,
     video_id: &str,
 ) -> Result<TimedTextTranscript, ConnectorError> {
@@ -4000,7 +4415,7 @@ fn select_track_url(tracks: &Value) -> Option<String> {
 }
 
 async fn fetch_transcript_from_timedtext_url(
-    client: &HttpClient,
+    client: &YouTubeClient,
     timedtext_url: &str,
     channel_video: bool,
 ) -> Result<TimedTextTranscript, (&'static str, String)> {
@@ -4009,15 +4424,14 @@ async fn fetch_transcript_from_timedtext_url(
         let detail = "YouTube answered the caption request without any text";
         (EMPTY_TRANSCRIPT, detail.to_string())
     };
-    let body = client
-        .get(timedtext_url)
-        .send()
-        .await
-        .and_then(|response| response.error_for_status())
-        .map_err(|e| failed(e.to_string()))?
-        .text()
-        .await
-        .map_err(|e| failed(e.to_string()))?;
+    let response = match client.get(timedtext_url).send().await {
+        Ok(resp) => resp.error_for_status().map_err(|e| failed(e.to_string()))?,
+        Err(SendError::LimitReached) => {
+            return Err((REQUEST_LIMIT, "request limit reached".to_string()))
+        }
+        Err(SendError::Http(e)) => return Err(failed(e.to_string())),
+    };
+    let body = response.text().await.map_err(|e| failed(e.to_string()))?;
     if body.trim().is_empty() {
         return Err(empty());
     }
@@ -4402,7 +4816,7 @@ mod tests {
     async fn captions_disabled_has_stable_reason_without_network() {
         let mut player = player_fixture();
         player.as_object_mut().unwrap().remove("captions");
-        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let client = youtube_http_client(&Egress::default(), None, None).unwrap();
         let error = fetch_transcript_from_player(&client, &player, false)
             .await
             .expect_err("captions disabled");
@@ -4439,6 +4853,8 @@ mod tests {
             transcript: Some("Hello".to_string()),
             chapters: Vec::new(),
             transcript_unavailable_reason: None,
+            request_limit_reached: None,
+            requests_used: None,
         })
         .unwrap();
         assert_eq!(concise["title"], "Fixture title");
@@ -4451,6 +4867,8 @@ mod tests {
             transcript: Some("Hello".to_string()),
             chapters: Vec::new(),
             transcript_unavailable_reason: None,
+            request_limit_reached: None,
+            requests_used: None,
         })
         .unwrap();
         assert_eq!(detailed["id"], "fixture123");
@@ -4743,6 +5161,7 @@ mod tests {
             published_after: None,
             published_within_days: None,
             output_format: OutputFormat::Raw,
+            max_requests: None,
         };
 
         assert_eq!(effective_list_source(&input).unwrap(), ListSource::Playlist);
@@ -5097,12 +5516,13 @@ mod tests {
             &self,
             _config: &YouTubeInnertubeConfig,
             token: &str,
-        ) -> Result<Value, GetError> {
+        ) -> Result<Value, ListEnd> {
             self.fetched.borrow_mut().push(token.to_string());
             self.next
                 .get(token)
                 .cloned()
                 .unwrap_or_else(|| panic!("no recorded page for {token}"))
+                .map_err(ListEnd::Error)
         }
     }
 
@@ -5132,6 +5552,8 @@ mod tests {
             playlist_title: listed.title,
             stop_reason: None,
             next_cursor: None,
+            request_limit_reached: None,
+            requests_used: None,
         };
         let page = item_v2::listing_page(Listing::Full, &out, listed.end);
         // What a caller reads is the serialized page, checked.
@@ -5375,6 +5797,7 @@ mod tests {
             published_after: None,
             published_within_days: None,
             output_format: OutputFormat::ItemV2,
+            max_requests: None,
         };
         assert_eq!(
             item_v2::listing_kind(&input, ListSource::Playlist),
@@ -5567,7 +5990,7 @@ mod tests {
         auth.insert("proxy_url".into(), proxy);
         let retry = Egress::from_auth(&auth).unwrap();
         assert!(channel_proxy_block(&retry, true, "fixture123").is_none());
-        let client = youtube_http_client(&retry, None).unwrap();
+        let client = youtube_http_client(&retry, None, None).unwrap();
         let page = player_with_captions("http://video.invalid/text");
         let captions = fetch_transcript_from_player(&client, &page, true).await.unwrap();
         assert_eq!(captions.text, "hello");
@@ -5575,7 +5998,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_channel_video_stops_at_a_caption_challenge() {
-        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let client = youtube_http_client(&Egress::default(), None, None).unwrap();
         let (origin, calls) = serve_youtube("/text").await;
         let page = player_with_captions(&format!("{origin}/challenge"));
         let read = |channel| {
@@ -5589,7 +6012,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_served_with_empty_captions_is_read_through_the_visionos_player() {
-        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let client = youtube_http_client(&Egress::default(), None, None).unwrap();
         let (origin, _) = serve_youtube("/text").await;
         let page = player_with_captions(&format!("{origin}/empty"));
         let read = |html| fetch_player_captions(&client, &origin, &page, "fixture123", html, false);
@@ -5616,7 +6039,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_page_with_a_visitor_id_is_tried_once_through_the_visionos_player() {
-        let client = youtube_http_client(&Egress::default(), None).unwrap();
+        let client = youtube_http_client(&Egress::default(), None, None).unwrap();
         let (origin, calls) = serve_youtube("/text").await;
         let mut page = refused_player();
         page["microformat"] = player_fixture()["microformat"].clone();
@@ -5703,5 +6126,618 @@ mod tests {
         // A listing that can be read is one, whatever its titles say.
         let titled = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k","INNERTUBE_CONTEXT":{"client":{"clientName":"WEB","clientVersion":"2"}}});</script><script>var ytInitialData = {"title":"Sign in to confirm you're not a bot, explained"};</script>"#;
         assert!(read(&list, titled).is_ok());
+    }
+
+    async fn spawn_counting_server<F>(
+        handler: F,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+    where
+        F: Fn(&str, &str, usize) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = hits_clone.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let req_line = head.lines().next().unwrap_or_default();
+                    let body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+                    let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let (status, headers, resp_body) = handler(req_line, &body, n);
+                    let reason = match status {
+                        200 => "OK",
+                        302 => "Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&resp_body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (origin, hits)
+    }
+
+    fn playlist_html_page(video_id: &str, next_token: Option<&str>) -> String {
+        let mut items = vec![json!({
+            "playlistVideoRenderer": {
+                "videoId": video_id,
+                "title": { "runs": [{ "text": format!("Video {video_id}") }] },
+                "shortBylineText": { "runs": [{ "text": "Creator" }] }
+            }
+        })];
+        if let Some(token) = next_token {
+            items.push(json!({
+                "continuationItemRenderer": {
+                    "continuationEndpoint": {
+                        "continuationCommand": { "token": token }
+                    }
+                }
+            }));
+        }
+        let data = json!({
+            "metadata": { "playlistMetadataRenderer": { "title": "Counting Playlist" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "selected": true,
+                            "content": { "playlistVideoListRenderer": { "contents": items } }
+                        }
+                    }]
+                }
+            }
+        });
+        format!(
+            r#"<html><script>ytcfg.set({{"INNERTUBE_API_KEY":"k","INNERTUBE_CONTEXT":{{"client":{{"clientName":"WEB","clientVersion":"2"}}}}}});</script><script>var ytInitialData = {data};</script></html>"#
+        )
+    }
+
+    fn playlist_continuation_json(video_id: &str, next_token: Option<&str>) -> String {
+        let mut items = vec![json!({
+            "playlistVideoRenderer": {
+                "videoId": video_id,
+                "title": { "runs": [{ "text": format!("Video {video_id}") }] },
+                "shortBylineText": { "runs": [{ "text": "Creator" }] }
+            }
+        })];
+        if let Some(token) = next_token {
+            items.push(json!({
+                "continuationItemRenderer": {
+                    "continuationEndpoint": {
+                        "continuationCommand": { "token": token }
+                    }
+                }
+            }));
+        }
+        json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": { "continuationItems": items }
+            }]
+        })
+        .to_string()
+    }
+
+    fn watch_page_html(player: &Value) -> String {
+        format!(
+            r#"<html><script>ytcfg.set({{"VISITOR_DATA":"visitor\u003d\u003d"}});</script><script>var ytInitialPlayerResponse = {player};</script></html>"#
+        )
+    }
+
+    async fn call_youtube_tool(
+        connector: &YouTubeConnector,
+        tool: &'static str,
+        args: Value,
+    ) -> CallToolResult {
+        connector
+            .call_tool(CallToolRequestParam {
+                name: Cow::Borrowed(tool),
+                arguments: args.as_object().cloned(),
+            })
+            .await
+            .expect("tool call should return Ok")
+    }
+
+    #[tokio::test]
+    async fn list_max_requests_5_stops_before_6th_request_and_keeps_fetched_items() {
+        let (origin, hits) = spawn_counting_server(|req_line, body, _| {
+            if req_line.starts_with("GET /playlist") {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("vid00000001", Some("tok2")),
+                );
+            }
+            if req_line.starts_with("POST /youtubei/v1/browse") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let tok = parsed["continuation"].as_str().unwrap_or("");
+                let idx: usize = tok.strip_prefix("tok").and_then(|s| s.parse().ok()).unwrap_or(2);
+                let next = (idx < 8).then(|| format!("tok{}", idx + 1));
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    playlist_continuation_json(&format!("vid0000000{idx}"), next.as_deref()),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+
+        // item_v2: stops at 5 requests, returns the 5 videos already fetched, never sends a 6th.
+        let result = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLcounting",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let value = result.structured_content.unwrap();
+        assert_eq!(value["stop_reason"], "budget");
+        assert_eq!(value["request_limit_reached"], true);
+        assert_eq!(value["requests_used"], 5);
+        assert!(value["next_cursor"].is_null());
+        assert_eq!(value["items"].as_array().unwrap().len(), 5);
+        let page = crate::item::items_page_from_value(value).unwrap();
+        assert_eq!(page.stop_reason, crate::item::StopReason::Budget);
+        assert_eq!(page.request_limit_reached, Some(true));
+        assert_eq!(page.requests_used, Some(5));
+
+        // raw: same ceiling, returns the 5 already-fetched entries.
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        let raw_result = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLcounting",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let raw = raw_result.structured_content.unwrap();
+        assert_eq!(raw["stop_reason"], "budget");
+        assert_eq!(raw["request_limit_reached"], true);
+        assert_eq!(raw["requests_used"], 5);
+        assert_eq!(raw["entries"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn list_max_requests_5_counts_redirects_retries_and_handle_resolution() {
+        // 1) Redirect chain: 7 redirects on initial page -> stops after 5 requests, never sends 6th.
+        let (origin, hits) = spawn_counting_server(|req_line, _, n| {
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if path.starts_with("/playlist") || path.starts_with("/hop") {
+                return (
+                    302,
+                    vec![("Location".into(), format!("/hop{n}"))],
+                    String::new(),
+                );
+            }
+            (200, vec![], String::new())
+        })
+        .await;
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+        let res = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLredirect",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let val = res.structured_content.unwrap();
+        assert_eq!(val["stop_reason"], "budget");
+        assert_eq!(val["request_limit_reached"], true);
+        assert_eq!(val["requests_used"], 5);
+        assert!(val["items"].as_array().unwrap().is_empty());
+
+        // 2) Empty-page retries combined with redirects: each attempt takes 2 requests (redirect + empty),
+        //    3rd attempt hits request #5 on the redirect and stops before a 6th request is sent.
+        let empty_html = r#"<html><script>ytcfg.set({"INNERTUBE_API_KEY":"k","INNERTUBE_CONTEXT":{"client":{"clientName":"WEB","clientVersion":"2"}}});</script><script>var ytInitialData = {"metadata":{"playlistMetadataRenderer":{"title":"Empty"}}};</script></html>"#;
+        let empty_html_owned = empty_html.to_string();
+        let (origin2, hits2) = spawn_counting_server(move |req_line, _, _| {
+            if req_line.starts_with("GET /playlist") {
+                return (
+                    302,
+                    vec![("Location".into(), "/empty-page".into())],
+                    String::new(),
+                );
+            }
+            (
+                200,
+                vec![("Content-Type".into(), "text/html".into())],
+                empty_html_owned.clone(),
+            )
+        })
+        .await;
+        let connector2 = YouTubeConnector::new(None).await.unwrap().with_origin(origin2);
+        let res2 = call_youtube_tool(
+            &connector2,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLempty",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits2.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let val2 = res2.structured_content.unwrap();
+        assert_eq!(val2["stop_reason"], "budget");
+        assert_eq!(val2["request_limit_reached"], true);
+        assert_eq!(val2["requests_used"], 5);
+
+        // 3) Channel handle resolution (1 req) + initial page (1 req) + 3 continuations = 5 reqs.
+        let (origin3, hits3) = spawn_counting_server(|req_line, body, _| {
+            if req_line.starts_with("GET /@handle") {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    r#"<html><link rel="canonical" href="https://www.youtube.com/channel/UCabcdefghij12345"></html>"#.into(),
+                );
+            }
+            if req_line.starts_with("GET /channel/UCabcdefghij12345/videos") {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("vid00000001", Some("tok2")),
+                );
+            }
+            if req_line.starts_with("POST /youtubei/v1/browse") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let tok = parsed["continuation"].as_str().unwrap_or("");
+                let idx: usize = tok.strip_prefix("tok").and_then(|s| s.parse().ok()).unwrap_or(2);
+                let next = format!("tok{}", idx + 1);
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    playlist_continuation_json(&format!("vid0000000{idx}"), Some(&next)),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+        let connector3 = YouTubeConnector::new(None).await.unwrap().with_origin(origin3);
+        let res3 = call_youtube_tool(
+            &connector3,
+            "list",
+            json!({
+                "source": "channel",
+                "channel": "@handle",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits3.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let val3 = res3.structured_content.unwrap();
+        assert_eq!(val3["stop_reason"], "budget");
+        assert_eq!(val3["request_limit_reached"], true);
+        assert_eq!(val3["requests_used"], 5);
+    }
+
+    #[tokio::test]
+    async fn get_max_requests_5_counts_watch_redirects_player_and_captions_and_never_marks_gone() {
+        // Scenario A: /watch redirects 7 times -> stops at 5, never marks gone.
+        let (origin, hits) = spawn_counting_server(|_, _, n| {
+            (
+                302,
+                vec![("Location".into(), format!("/watch-hop-{n}"))],
+                String::new(),
+            )
+        })
+        .await;
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+        let res = call_youtube_tool(
+            &connector,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let val = res.structured_content.unwrap();
+        assert_eq!(val["request_limit_reached"], true);
+        assert_eq!(val["requests_used"], 5);
+        assert!(val["gone"].as_array().unwrap().is_empty());
+        assert_eq!(
+            val["failed"]["youtube:video:fixture1234"]["code"],
+            "request_limit"
+        );
+        let batch = crate::item::get_answer_from_value(val).unwrap();
+        assert!(batch.gone.is_empty());
+        assert_eq!(batch.request_limit_reached, Some(true));
+        assert_eq!(batch.requests_used, Some(5));
+
+        // Scenario B: watch (1) + empty captions (2) + visionOS player (3) + caption redirect hop 1 (4)
+        //             + caption redirect hop 2 (5) -> stops before 6th; raw returns title/description
+        //             already fetched from watch page; item_v2 never marks gone.
+        let origin_holder = Arc::new(std::sync::Mutex::new(String::new()));
+        let origin_ref = origin_holder.clone();
+        let (origin2, hits2) = spawn_counting_server(move |req_line, _, n| {
+            let base = origin_ref.lock().unwrap().clone();
+            if req_line.starts_with("GET /watch") {
+                let mut player = player_with_captions(&format!("{base}/empty-cap"));
+                player["videoDetails"]["videoId"] = json!("fixture1234");
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    watch_page_html(&player),
+                );
+            }
+            if req_line.starts_with("GET /empty-cap") {
+                return (200, vec![], String::new());
+            }
+            if req_line.starts_with("POST /youtubei/v1/player") {
+                let mut player = player_with_captions(&format!("{base}/cap-hop-0"));
+                player["videoDetails"]["videoId"] = json!("fixture1234");
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    player.to_string(),
+                );
+            }
+            if req_line.starts_with("GET /cap-hop-") {
+                return (
+                    302,
+                    vec![("Location".into(), format!("{base}/cap-hop-{n}"))],
+                    String::new(),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+        *origin_holder.lock().unwrap() = origin2.clone();
+        let connector2 = YouTubeConnector::new(None).await.unwrap().with_origin(origin2);
+
+        let yt_dlp_before = yt_dlp::YT_DLP_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst);
+        let raw_res = call_youtube_tool(
+            &connector2,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "response_format": "detailed",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        assert_eq!(hits2.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(
+            yt_dlp::YT_DLP_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            yt_dlp_before
+        );
+        let raw_val = raw_res.structured_content.unwrap();
+        assert_eq!(raw_val["title"], "Fixture title");
+        assert_eq!(raw_val["description"], "Fixture description");
+        assert_eq!(raw_val["transcript_unavailable_reason"], "request_limit");
+        assert_eq!(raw_val["request_limit_reached"], true);
+        assert_eq!(raw_val["requests_used"], 5);
+    }
+
+    #[tokio::test]
+    async fn get_with_max_requests_never_starts_yt_dlp_fallback_on_failure() {
+        let origin_holder = Arc::new(std::sync::Mutex::new(String::new()));
+        let origin_ref = origin_holder.clone();
+        let (origin, hits) = spawn_counting_server(move |req_line, _, _| {
+            let base = origin_ref.lock().unwrap().clone();
+            if req_line.starts_with("GET /watch") {
+                let mut player = player_with_captions(&format!("{base}/fail-cap"));
+                player["videoDetails"]["videoId"] = json!("fixture1234");
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    watch_page_html(&player),
+                );
+            }
+            // Both caption fetch and visionOS player fail with 500, which would normally
+            // fall back to yt-dlp when no limit is set.
+            (500, vec![], "upstream error".into())
+        })
+        .await;
+        *origin_holder.lock().unwrap() = origin.clone();
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+
+        let yt_dlp_before = yt_dlp::YT_DLP_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst);
+        let res = call_youtube_tool(
+            &connector,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        let yt_dlp_after = yt_dlp::YT_DLP_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(yt_dlp_after, yt_dlp_before, "yt-dlp must not start under max_requests");
+        // watch (1) + caption 500 (2) + visionOS 500 (3)
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let val = res.structured_content.unwrap();
+        assert_eq!(val["request_limit_reached"], false);
+        assert_eq!(val["requests_used"], 3);
+        assert!(val["gone"].as_array().unwrap().is_empty());
+        assert_eq!(
+            val["failed"]["youtube:video:fixture1234"]["code"],
+            "upstream_request_failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_path_without_max_requests_is_unchanged() {
+        // List walks all 7 pages (> 5) and omits request_limit_reached / requests_used.
+        let (origin, hits) = spawn_counting_server(|req_line, body, _| {
+            if req_line.starts_with("GET /playlist") {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    playlist_html_page("vid00000001", Some("tok2")),
+                );
+            }
+            if req_line.starts_with("POST /youtubei/v1/browse") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let tok = parsed["continuation"].as_str().unwrap_or("");
+                let idx: usize = tok.strip_prefix("tok").and_then(|s| s.parse().ok()).unwrap_or(2);
+                let next = (idx < 7).then(|| format!("tok{}", idx + 1));
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    playlist_continuation_json(&format!("vid0000000{idx}"), next.as_deref()),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+        let connector = YouTubeConnector::new(None).await.unwrap().with_origin(origin);
+
+        let item_list = call_youtube_tool(
+            &connector,
+            "list",
+            json!({
+                "source": "playlist",
+                "playlist": "PLfull",
+                "output_format": "item_v2"
+            }),
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 7);
+        let list_val = item_list.structured_content.unwrap();
+        assert_eq!(list_val["stop_reason"], "exhausted");
+        assert_eq!(list_val["items"].as_array().unwrap().len(), 7);
+        assert!(list_val.get("request_limit_reached").is_none());
+        assert!(list_val.get("requests_used").is_none());
+
+        // Get without max_requests returns bare rzn.item/v2 (no request_limit_reached / requests_used).
+        let origin_holder = Arc::new(std::sync::Mutex::new(String::new()));
+        let origin_ref = origin_holder.clone();
+        let (origin2, hits2) = spawn_counting_server(move |req_line, _, _| {
+            let base = origin_ref.lock().unwrap().clone();
+            if req_line.starts_with("GET /watch") {
+                let mut player = player_with_captions(&format!("{base}/text"));
+                player["videoDetails"]["videoId"] = json!("fixture1234");
+                return (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    watch_page_html(&player),
+                );
+            }
+            if req_line.starts_with("GET /text") {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    r#"{"events":[{"tStartMs":0,"dDurationMs":1000,"segs":[{"utf8":"hello world"}]}]}"#.into(),
+                );
+            }
+            (404, vec![], String::new())
+        })
+        .await;
+        *origin_holder.lock().unwrap() = origin2.clone();
+        let connector2 = YouTubeConnector::new(None).await.unwrap().with_origin(origin2);
+
+        let item_get = call_youtube_tool(
+            &connector2,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "output_format": "item_v2"
+            }),
+        )
+        .await;
+        assert_eq!(hits2.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let get_val = item_get.structured_content.unwrap();
+        assert_eq!(get_val["type"], "rzn.item/v2");
+        assert_eq!(get_val["key"], "youtube:video:fixture1234");
+        assert!(get_val.get("request_limit_reached").is_none());
+        assert!(get_val.get("requests_used").is_none());
+
+        let raw_get = call_youtube_tool(
+            &connector2,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "response_format": "concise"
+            }),
+        )
+        .await;
+        let raw_val = raw_get.structured_content.unwrap();
+        assert_eq!(raw_val["chapters"][0]["content"], "hello world");
+        assert!(raw_val.get("request_limit_reached").is_none());
+        assert!(raw_val.get("requests_used").is_none());
+
+        // With max_requests set and satisfied, item_v2 returns an ItemsBatch with the item and counts.
+        let capped_ok = call_youtube_tool(
+            &connector2,
+            "get",
+            json!({
+                "video_id": "fixture1234",
+                "output_format": "item_v2",
+                "max_requests": 5
+            }),
+        )
+        .await;
+        let capped_val = capped_ok.structured_content.unwrap();
+        assert_eq!(capped_val["request_limit_reached"], false);
+        assert_eq!(capped_val["requests_used"], 2);
+        let batch = crate::item::get_answer_from_value(capped_val).unwrap();
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].key, "youtube:video:fixture1234");
+        assert!(batch.gone.is_empty());
+        assert!(batch.failed.is_empty());
+        assert_eq!(batch.request_limit_reached, Some(false));
+        assert_eq!(batch.requests_used, Some(2));
     }
 }

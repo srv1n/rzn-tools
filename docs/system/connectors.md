@@ -220,6 +220,15 @@ ignores user yt-dlp configuration. HTTP requests have a 20-second timeout; yt-dl
 process timeout and bounded retries. Metadata can still be returned with
 `transcript_unavailable_reason` when captions cannot be fetched.
 
+`list` and `get` accept an optional `max_requests` cap on outgoing HTTP requests for the call.
+Every request takes one from a shared counter before it is sent: channel handle resolution, list
+pages, continuations, empty-page retries, the watch page, the visionOS player, captions, and each
+redirect hop. When `max_requests` is set, the `yt-dlp` fallback is disabled because its requests
+cannot be counted. At the limit the call stops, returns what it already has, sets
+`request_limit_reached` and `requests_used`, and never reports an unfetched item as `gone` (`list`
+ends with `stop_reason: "budget"`; `item_v2` `get` returns a batch with `failed[key].code =
+"request_limit"`). Without `max_requests`, behavior and output fields are unchanged.
+
 Keep the optional fallback current with its package manager, for example
 `brew upgrade yt-dlp`. YouTube extraction also needs yt-dlp's EJS scripts and a
 [supported JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS).

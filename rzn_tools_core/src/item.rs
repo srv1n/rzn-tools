@@ -538,6 +538,12 @@ pub struct ItemsPage {
     /// On the last page: the `since` of the next delta call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// True when the caller set a request cap (`max_requests`) and the call stopped at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limit_reached: Option<bool>,
+    /// Outgoing HTTP requests sent by this call, reported when a request cap was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_used: Option<u32>,
 }
 
 impl ItemsPage {
@@ -561,6 +567,8 @@ impl ItemsPage {
             mode: None,
             removed: Vec::new(),
             state: None,
+            request_limit_reached: None,
+            requests_used: None,
         }
     }
 
@@ -1020,6 +1028,12 @@ pub struct ItemsBatch {
     pub gone: Vec<String>,
     #[serde(default)]
     pub failed: BTreeMap<String, GetError>,
+    /// True when the caller set a request cap (`max_requests`) and the call stopped at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_limit_reached: Option<bool>,
+    /// Outgoing HTTP requests sent by this call, reported when a request cap was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_used: Option<u32>,
 }
 
 /// Read a get's `structuredContent`: a full `rzn.item/v2`, or a batch answer whose items are

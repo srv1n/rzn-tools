@@ -74,6 +74,7 @@ pub(super) fn video_answer(
         "ip_blocked" => (GetErrorClass::RateLimited, "ip_blocked"),
         "bot_check" => (GetErrorClass::RateLimited, "bot_check"),
         "upstream_request_failed" => (GetErrorClass::Transient, "upstream_request_failed"),
+        "request_limit" => (GetErrorClass::Transient, "request_limit"),
         // Captions that YouTube lists but sends empty, unlike a video that has none.
         "empty_transcript" => (GetErrorClass::Transient, "empty_transcript"),
         _ => (GetErrorClass::Transient, "captions_unavailable"),
@@ -242,13 +243,17 @@ pub(super) fn listing_page(
             item
         })
         .collect();
-    match end {
+    let mut page = match end {
         ListEnd::Continue(cursor) => ItemsPage::new(items, Some(cursor), input_listing),
         ListEnd::Exhausted => ItemsPage::new(items, None, input_listing),
         ListEnd::Limit => ItemsPage::stopped(items, input_listing, StopReason::Limit),
+        ListEnd::Budget => ItemsPage::stopped(items, input_listing, StopReason::Budget),
         ListEnd::Challenge(_) => ItemsPage::stopped(items, input_listing, StopReason::Challenge),
         ListEnd::Error(error) => ItemsPage::failed(items, input_listing, error),
-    }
+    };
+    page.request_limit_reached = out.request_limit_reached;
+    page.requests_used = out.requests_used;
+    page
 }
 
 /// A playlist or a channel's uploads is a `full` listing; a date filter makes it a `feed`.
